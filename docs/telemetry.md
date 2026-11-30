@@ -28,8 +28,8 @@ The `notify-batch` URL must be absolute and point to the app domain (not the R2/
 
 1. Composer resolves and downloads packages directly from WordPress.org (dist URLs point to `downloads.wordpress.org`).
 2. After install, Composer POSTs to `/downloads` with the list of installed packages.
-3. The app ingests events inline with `INSERT OR IGNORE` (no background queue).
-4. If the server is unreachable, the install still succeeds — notifications are best-effort.
+3. The app appends the events to a local spool and responds; a background ingester in `serve` moves them into `install_events` (see [Durable ingestion](#durable-ingestion)).
+4. If the server is unreachable, the install still succeeds, but Composer gives up after 3 seconds and never retries, so that notification is lost.
 
 ### POST Format
 
@@ -64,7 +64,7 @@ Data model:
 Uses a rolling time bucket and unique constraint instead of advisory locks:
 
 ```
-dedupe_bucket = floor(unix_timestamp / dedupe_window_seconds)
+dedupe_bucket = floor(received_unix_timestamp / dedupe_window_seconds)
 dedupe_hash   = sha256(ip_hash + package_id + version + user_agent_hash)
 ```
 
@@ -76,7 +76,18 @@ dedupe_hash   = sha256(ip_hash + package_id + version + user_agent_hash)
 
 - Dedupe at bucket granularity (close to the Laravel app's rolling-window behavior).
 - Simpler and lock-free under SQLite's write serialization.
-- No background queue needed — inline `INSERT OR IGNORE` is fast enough for expected traffic.
+- `created_at` and the dedupe bucket come from when the request was received, not when the event was ingested, so replaying a spooled event is a no-op.
+
+### Durable ingestion
+
+Composer's notify request times out after 3 seconds and is never retried, so an event not stored while the request is open is lost for good. The main database's write lock is shared with the pipeline and hourly jobs, so `/downloads` never writes to it:
+
+- The handler appends the batch to `install_spool.db` (next to the main database, `synchronous=FULL`) and only then responds. Only the server process opens this file, so nothing else can hold its lock.
+- A background ingester moves spooled events into `install_events` in batches of up to 500, in one main-database transaction per batch, and deletes them from the spool only after that commits. A crash in between replays the batch, which `INSERT OR IGNORE` on `(dedupe_hash, dedupe_bucket)` ignores.
+- On any error (lock timeout, disk, schema) the events stay spooled and the batch is retried with backoff up to 1 minute; the first failure of a streak is reported to Sentry and every retry is logged as `install ingest failed`. Events for unknown or inactive packages are skipped, as before.
+- On shutdown the server drains in-flight requests (which finish spooling) before stopping the ingester; anything still spooled is ingested on the next start.
+
+The spool isn't replicated by Litestream; events normally sit in it for well under a second.
 
 ## Aggregation
 
@@ -104,6 +115,7 @@ Public browser and detail pages expose:
 
 ## Operational Notes
 
-- The `/downloads` endpoint is lightweight — validates the POST and inserts inline.
+- The `/downloads` endpoint is lightweight — validates the POST and appends it to the spool.
+- A growing spool (`sqlite3 install_spool.db "SELECT COUNT(*) FROM install_spool"`) or `install ingest failed` log lines mean events are waiting on the main database.
 - If the endpoint is down, Composer installs are unaffected (users still download directly from WordPress.org).
 - Stale counters indicate `aggregate-installs` hasn't run — check the timer/cron.

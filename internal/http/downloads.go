@@ -1,9 +1,14 @@
 package http
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
+	"time"
+
+	"github.com/getsentry/sentry-go"
 
 	"github.com/roots/wp-packages/internal/app"
 	"github.com/roots/wp-packages/internal/telemetry"
@@ -40,24 +45,30 @@ func handleDownloads(a *app.App) http.HandlerFunc {
 		ip := clientIP(r)
 		ipHash := telemetry.HashIP(ip)
 		uaHash := telemetry.HashUserAgent(r.Header.Get("User-Agent"))
-		dedupeWindow := a.Config.Telemetry.DedupeWindowSeconds
+		receivedAt := time.Now()
 
+		events := make([]telemetry.SpoolEvent, 0, len(downloads))
 		for _, dl := range downloads {
 			if dl.Name == "" || dl.Version == "" {
 				continue
 			}
-
-			pkgID, err := telemetry.LookupPackageID(r.Context(), a.DB, dl.Name)
-			if err != nil || pkgID == 0 {
-				continue
-			}
-
-			_, _ = telemetry.RecordInstall(r.Context(), a.DB, telemetry.InstallParams{
-				PackageID:     pkgID,
+			events = append(events, telemetry.SpoolEvent{
+				PackageName:   dl.Name,
 				Version:       dl.Version,
 				IPHash:        ipHash,
 				UserAgentHash: uaHash,
-			}, dedupeWindow)
+				ReceivedAt:    receivedAt,
+			})
+		}
+
+		// Spool instead of writing to the main database: Composer gives up
+		// after 3 seconds and never retries, so the request must not wait on
+		// the main database's write lock. The background ingester moves
+		// spooled events into install_events. A client disconnect must not
+		// cancel the append.
+		if err := a.InstallSpool.Append(context.WithoutCancel(r.Context()), events); err != nil {
+			a.Logger.Error("failed to spool install events; they are lost", "count", len(events), "error", err)
+			sentry.CaptureException(fmt.Errorf("spooling %d install events: %w", len(events), err))
 		}
 
 		w.Header().Set("Content-Type", "application/json")

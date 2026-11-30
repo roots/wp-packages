@@ -15,11 +15,19 @@ import (
 // Uses INSERT OR IGNORE with the UNIQUE(dedupe_hash, dedupe_bucket) constraint.
 // Returns true if a new row was inserted, false if deduplicated.
 func RecordInstall(ctx context.Context, db *sql.DB, params InstallParams, dedupeWindowSeconds int) (bool, error) {
+	return insertInstallEvent(ctx, db, params, time.Now(), dedupeWindowSeconds)
+}
+
+// insertInstallEvent inserts one install event received at receivedAt. The
+// dedupe bucket and created_at come from receivedAt, not the insert time, so
+// re-inserting the same received event (e.g. replaying the spool after a
+// crash) is ignored by the UNIQUE(dedupe_hash, dedupe_bucket) constraint.
+func insertInstallEvent(ctx context.Context, db execer, params InstallParams, receivedAt time.Time, dedupeWindowSeconds int) (bool, error) {
 	if dedupeWindowSeconds <= 0 {
 		dedupeWindowSeconds = 3600
 	}
-	now := time.Now().UTC()
-	bucket := now.Unix() / int64(dedupeWindowSeconds)
+	receivedAt = receivedAt.UTC()
+	bucket := receivedAt.Unix() / int64(dedupeWindowSeconds)
 	dedupeHash := computeDedupeHash(params.IPHash, params.PackageID, params.Version, params.UserAgentHash)
 
 	result, err := db.ExecContext(ctx, `
@@ -27,7 +35,7 @@ func RecordInstall(ctx context.Context, db *sql.DB, params InstallParams, dedupe
 			(package_id, version, ip_hash, user_agent_hash, dedupe_bucket, dedupe_hash, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		params.PackageID, params.Version, params.IPHash, params.UserAgentHash,
-		bucket, dedupeHash, now.Format(time.RFC3339),
+		bucket, dedupeHash, receivedAt.Format(time.RFC3339),
 	)
 	if err != nil {
 		return false, fmt.Errorf("inserting install event: %w", err)
@@ -38,6 +46,11 @@ func RecordInstall(ctx context.Context, db *sql.DB, params InstallParams, dedupe
 		return false, fmt.Errorf("checking rows affected: %w", err)
 	}
 	return rows > 0, nil
+}
+
+// execer is satisfied by *sql.DB, *sql.Conn and *sql.Tx.
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
 // InstallParams holds the parameters for recording an install event.

@@ -13,6 +13,7 @@ import (
 	"github.com/roots/wp-packages/internal/config"
 	"github.com/roots/wp-packages/internal/db"
 	"github.com/roots/wp-packages/internal/packagist"
+	"github.com/roots/wp-packages/internal/telemetry"
 )
 
 type App struct {
@@ -21,6 +22,9 @@ type App struct {
 	Logger    *slog.Logger
 	Packagist *packagist.DownloadsCache
 	Blog      *blog.PostsCache
+
+	// InstallSpool queues install telemetry for the server; set by serve.
+	InstallSpool *telemetry.Spool
 }
 
 func New(cfg *config.Config) (*App, error) {

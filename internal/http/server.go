@@ -14,6 +14,7 @@ import (
 
 	"github.com/getsentry/sentry-go"
 	"github.com/roots/wp-packages/internal/app"
+	"github.com/roots/wp-packages/internal/telemetry"
 )
 
 // systemdListener returns a net.Listener from a socket fd passed by systemd
@@ -42,6 +43,35 @@ func systemdListener() (net.Listener, error) {
 }
 
 func ListenAndServe(a *app.App) error {
+	if a.InstallSpool == nil {
+		spool, err := telemetry.OpenSpool(telemetry.SpoolPath(a.Config.DB.Path))
+		if err != nil {
+			return fmt.Errorf("opening install spool: %w", err)
+		}
+		defer func() { _ = spool.Close() }()
+		a.InstallSpool = spool
+	}
+
+	// Move spooled install events into the main database in the background.
+	ingestCtx, stopIngest := context.WithCancel(context.Background())
+	ingestDone := make(chan struct{})
+	go func() {
+		defer close(ingestDone)
+		(&telemetry.Ingester{
+			Spool:               a.InstallSpool,
+			DB:                  a.DB,
+			DedupeWindowSeconds: a.Config.Telemetry.DedupeWindowSeconds,
+			Logger:              a.Logger,
+		}).Run(ingestCtx)
+	}()
+	// Runs after the server has drained, so in-flight requests finish
+	// spooling first. Anything not yet ingested stays in the spool for the
+	// next start.
+	defer func() {
+		stopIngest()
+		<-ingestDone
+	}()
+
 	router := NewRouter(a)
 
 	csrfProtection := http.NewCrossOriginProtection()

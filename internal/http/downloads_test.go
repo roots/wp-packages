@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"github.com/roots/wp-packages/internal/app"
 	"github.com/roots/wp-packages/internal/config"
 	"github.com/roots/wp-packages/internal/db"
+	"github.com/roots/wp-packages/internal/telemetry"
 )
 
 func setupTestApp(t *testing.T) *app.App {
@@ -52,12 +54,29 @@ func setupTestApp(t *testing.T) *app.App {
 
 	t.Cleanup(func() { _ = database.Close() })
 
+	spool, err := telemetry.OpenSpool(t.TempDir() + "/install_spool.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = spool.Close() })
+
 	return &app.App{
 		Config: &config.Config{
 			Telemetry: config.TelemetryConfig{DedupeWindowSeconds: 3600},
 		},
-		DB:     database,
-		Logger: slog.Default(),
+		DB:           database,
+		Logger:       slog.Default(),
+		InstallSpool: spool,
+	}
+}
+
+// drainSpool runs the ingester until everything the handler spooled is in
+// install_events.
+func drainSpool(t *testing.T, a *app.App) {
+	t.Helper()
+	in := &telemetry.Ingester{Spool: a.InstallSpool, DB: a.DB, DedupeWindowSeconds: a.Config.Telemetry.DedupeWindowSeconds, Logger: a.Logger}
+	if err := in.Drain(context.Background()); err != nil {
+		t.Fatalf("draining install spool: %v", err)
 	}
 }
 
@@ -118,6 +137,7 @@ func TestDownloads_UnknownPackage(t *testing.T) {
 	}
 
 	// No events should be recorded
+	drainSpool(t, a)
 	var count int
 	_ = a.DB.QueryRow("SELECT COUNT(*) FROM install_events").Scan(&count)
 	if count != 0 {
@@ -148,6 +168,7 @@ func TestDownloads_BatchCap(t *testing.T) {
 
 	// With distinct versions, each item is a unique event.
 	// Cap should limit processing to 100 items.
+	drainSpool(t, a)
 	var count int
 	_ = a.DB.QueryRow("SELECT COUNT(*) FROM install_events").Scan(&count)
 	if count != 100 {
@@ -175,6 +196,7 @@ func TestDownloads_DeduplicatesWithinWindow(t *testing.T) {
 	w = httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 
+	drainSpool(t, a)
 	var count int
 	_ = a.DB.QueryRow("SELECT COUNT(*) FROM install_events").Scan(&count)
 	if count != 1 {
@@ -199,6 +221,7 @@ func TestDownloads_RequestBodyTooLarge(t *testing.T) {
 		t.Fatalf("oversized payload: status = %d, want 200", w.Code)
 	}
 
+	drainSpool(t, a)
 	var count int
 	_ = a.DB.QueryRow("SELECT COUNT(*) FROM install_events").Scan(&count)
 	if count != 0 {
@@ -224,5 +247,32 @@ func TestClientIP(t *testing.T) {
 				t.Errorf("clientIP(%q) = %q, want %q", tt.remoteAddr, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestDownloads_SpoolsWithoutTouchingMainDB(t *testing.T) {
+	a := setupTestApp(t)
+	handler := handleDownloads(a)
+
+	// The main database is unusable (in production: write-locked by the
+	// pipeline or an hourly job). Composer gives up after 3s and never
+	// retries, so the request must still store the events.
+	_ = a.DB.Close()
+
+	body := `{"downloads":[{"name":"wp-plugin/akismet","version":"5.0"},{"name":"wp-plugin/akismet","version":"6.0"}]}`
+	req := httptest.NewRequest("POST", "/downloads", strings.NewReader(body))
+	req.RemoteAddr = "10.0.0.1:12345"
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != 200 {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	n, err := a.InstallSpool.Len(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("spooled %d events, want 2", n)
 	}
 }
