@@ -169,10 +169,17 @@ func AggregateInstalls(ctx context.Context, db *sql.DB) (AggregateResult, error)
 // only needs a WAL read snapshot of the main database, and the UPDATEs then
 // touch only rows whose value actually changed, keeping both the lock window
 // and the WAL small.
+//
+// The reset steps' candidate rows are found the same way. Their filters are on
+// counter columns stored after versions_json, so evaluating them means reading
+// every row's overflow pages (~the whole table, seconds on production); done
+// under the write lock that blocked every other writer for that long.
 func recomputeCounters(ctx context.Context, r *stepRecorder, thirtyDaysAgo string, result *AggregateResult) error {
 	dropTemp := func() {
 		_, _ = r.conn.ExecContext(context.WithoutCancel(ctx), `DROP TABLE IF EXISTS temp.agg_totals`)
 		_, _ = r.conn.ExecContext(context.WithoutCancel(ctx), `DROP TABLE IF EXISTS temp.agg_30d`)
+		_, _ = r.conn.ExecContext(context.WithoutCancel(ctx), `DROP TABLE IF EXISTS temp.reset_total_ids`)
+		_, _ = r.conn.ExecContext(context.WithoutCancel(ctx), `DROP TABLE IF EXISTS temp.reset_30d_ids`)
 	}
 	dropTemp()
 	defer dropTemp()
@@ -192,6 +199,24 @@ func recomputeCounters(ctx context.Context, r *stepRecorder, thirtyDaysAgo strin
 		WHERE created_at >= ?
 		GROUP BY package_id`, thirtyDaysAgo); err != nil {
 		return fmt.Errorf("aggregating 30d installs: %w", err)
+	}
+
+	// Packages whose counters should drop to zero. update_totals/update_30d
+	// only touch packages that are in agg_totals/agg_30d, so these sets don't
+	// change between here and the reset writes below.
+	if err := r.read(ctx, "find_reset_totals", `
+		CREATE TEMP TABLE reset_total_ids AS
+		SELECT id FROM packages
+		WHERE (wp_packages_installs_total > 0 OR last_installed_at IS NOT NULL)
+		AND id NOT IN (SELECT package_id FROM temp.agg_totals)`); err != nil {
+		return fmt.Errorf("finding stale total counts: %w", err)
+	}
+	if err := r.read(ctx, "find_reset_30d", `
+		CREATE TEMP TABLE reset_30d_ids AS
+		SELECT id FROM packages
+		WHERE wp_packages_installs_30d > 0
+		AND id NOT IN (SELECT package_id FROM temp.agg_30d)`); err != nil {
+		return fmt.Errorf("finding stale 30d counts: %w", err)
 	}
 
 	if err := r.write(ctx, "update_totals", func(tx *sql.Tx) error {
@@ -215,8 +240,8 @@ func recomputeCounters(ctx context.Context, r *stepRecorder, thirtyDaysAgo strin
 			UPDATE packages SET
 				wp_packages_installs_total = 0,
 				last_installed_at = NULL
-			WHERE (wp_packages_installs_total > 0 OR last_installed_at IS NOT NULL)
-			AND id NOT IN (SELECT package_id FROM temp.agg_totals)`); err != nil {
+			WHERE id IN (SELECT id FROM temp.reset_total_ids)
+			AND (wp_packages_installs_total > 0 OR last_installed_at IS NOT NULL)`); err != nil {
 			return fmt.Errorf("resetting stale total counts: %w", err)
 		}
 		return nil
@@ -241,8 +266,8 @@ func recomputeCounters(ctx context.Context, r *stepRecorder, thirtyDaysAgo strin
 	return r.write(ctx, "reset_30d", func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
 			UPDATE packages SET wp_packages_installs_30d = 0
-			WHERE wp_packages_installs_30d > 0
-			AND id NOT IN (SELECT package_id FROM temp.agg_30d)`)
+			WHERE id IN (SELECT id FROM temp.reset_30d_ids)
+			AND wp_packages_installs_30d > 0`)
 		if err != nil {
 			return fmt.Errorf("resetting stale 30d counts: %w", err)
 		}

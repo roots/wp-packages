@@ -485,7 +485,7 @@ func TestAggregateInstalls_RecordsStepTimings(t *testing.T) {
 		t.Fatalf("aggregate: %v", err)
 	}
 
-	want := []string{"incremental", "aggregate_totals", "aggregate_30d", "update_totals", "reset_totals", "update_30d", "reset_30d", "prune", "refresh_site_stats"}
+	want := []string{"incremental", "aggregate_totals", "aggregate_30d", "find_reset_totals", "find_reset_30d", "update_totals", "reset_totals", "update_30d", "reset_30d", "prune", "refresh_site_stats"}
 	if len(result.Steps) != len(want) {
 		t.Fatalf("got %d steps, want %d: %+v", len(result.Steps), len(want), result.Steps)
 	}
