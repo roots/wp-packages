@@ -164,3 +164,54 @@ func TestIngester_KeepsEventsThroughLockAndErrors(t *testing.T) {
 	}
 	waitFor(t, "events ingested after recovery", func() bool { return eventCount(t, database) == 3 && spoolLen(t, s) == 0 })
 }
+
+func TestSpool_IDsNotReusedAcrossIngesters(t *testing.T) {
+	ctx := context.Background()
+	database := setupTestDB(t)
+	s := setupSpool(t)
+
+	// Ingester A reads a batch, then stalls (e.g. waiting for the main
+	// database's write lock).
+	spoolEvents(t, s, time.Now(), "1.0", "2.0")
+	stale, err := s.peek(ctx, ingestBatchSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Ingester B ingests and empties the spool; then a new event arrives.
+	if err := newIngester(s, database).Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	spoolEvents(t, s, time.Now(), "3.0")
+
+	// A finishes and removes what it read. The new event must survive.
+	if err := s.remove(ctx, stale[len(stale)-1].id); err != nil {
+		t.Fatal(err)
+	}
+	if n := spoolLen(t, s); n != 1 {
+		t.Fatalf("spool = %d after stale remove, want 1 (the new event)", n)
+	}
+	if err := newIngester(s, database).Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := eventCount(t, database); n != 3 {
+		t.Fatalf("install_events = %d, want 3", n)
+	}
+}
+
+func TestIngester_RecordsInstallsForPackagesClosedSinceReceipt(t *testing.T) {
+	database := setupTestDB(t)
+	s := setupSpool(t)
+
+	spoolEvents(t, s, time.Now(), "1.0")
+	// The package is closed after the install was received but before ingest.
+	if _, err := database.Exec(`UPDATE packages SET is_active = 0 WHERE name = 'akismet'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := newIngester(s, database).Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := eventCount(t, database); n != 1 {
+		t.Fatalf("install_events = %d, want 1", n)
+	}
+}

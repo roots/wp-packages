@@ -6,8 +6,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/roots/wp-packages/internal/app"
 	"github.com/roots/wp-packages/internal/config"
@@ -149,9 +152,9 @@ func TestDownloads_BatchCap(t *testing.T) {
 	a := setupTestApp(t)
 	handler := handleDownloads(a)
 
-	// Build 150-item batch with distinct versions so each produces a unique event
+	// Build an oversized batch with distinct versions so each produces a unique event
 	var items []string
-	for i := range 150 {
+	for i := range maxDownloadsPerRequest + 200 {
 		items = append(items, fmt.Sprintf(`{"name":"wp-plugin/akismet","version":"%d.0"}`, i))
 	}
 	body := `{"downloads":[` + strings.Join(items, ",") + `]}`
@@ -167,12 +170,12 @@ func TestDownloads_BatchCap(t *testing.T) {
 	}
 
 	// With distinct versions, each item is a unique event.
-	// Cap should limit processing to 100 items.
+	// Cap should limit processing to maxDownloadsPerRequest items.
 	drainSpool(t, a)
 	var count int
 	_ = a.DB.QueryRow("SELECT COUNT(*) FROM install_events").Scan(&count)
-	if count != 100 {
-		t.Errorf("expected exactly 100 events (batch capped from 150), got %d", count)
+	if count != maxDownloadsPerRequest {
+		t.Errorf("expected exactly %d events (batch capped), got %d", maxDownloadsPerRequest, count)
 	}
 }
 
@@ -274,5 +277,46 @@ func TestDownloads_SpoolsWithoutTouchingMainDB(t *testing.T) {
 	}
 	if n != 2 {
 		t.Fatalf("spooled %d events, want 2", n)
+	}
+}
+
+func TestDownloads_RecordsDirectlyWithoutSpool(t *testing.T) {
+	a := setupTestApp(t)
+	a.InstallSpool = nil // spool couldn't be opened
+	handler := handleDownloads(a)
+
+	body := `{"downloads":[{"name":"wp-plugin/akismet","version":"5.0"}]}`
+	req := httptest.NewRequest("POST", "/downloads", strings.NewReader(body))
+	req.RemoteAddr = "10.0.0.1:12345"
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	var count int
+	_ = a.DB.QueryRow("SELECT COUNT(*) FROM install_events").Scan(&count)
+	if w.Code != 200 || count != 1 {
+		t.Fatalf("status = %d, install_events = %d; want 200 and 1", w.Code, count)
+	}
+}
+
+func TestOpenInstallSpool_MovesCorruptFileAside(t *testing.T) {
+	dir := t.TempDir()
+	a := setupTestApp(t)
+	a.Config.DB.Path = dir + "/wppackages.db"
+	spoolPath := telemetry.SpoolPath(a.Config.DB.Path)
+	if err := os.WriteFile(spoolPath, []byte("this is not a sqlite database, it is garbage padding the header out"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	spool := openInstallSpool(a)
+	if spool == nil {
+		t.Fatal("expected a fresh spool after moving the corrupt one aside")
+	}
+	t.Cleanup(func() { _ = spool.Close() })
+	if err := spool.Append(context.Background(), []telemetry.SpoolEvent{{PackageName: "wp-plugin/akismet", Version: "1.0", ReceivedAt: time.Now()}}); err != nil {
+		t.Fatalf("fresh spool not usable: %v", err)
+	}
+	aside, _ := filepath.Glob(spoolPath + ".broken-*")
+	if len(aside) != 1 {
+		t.Fatalf("expected the corrupt spool to be kept aside, found %v", aside)
 	}
 }

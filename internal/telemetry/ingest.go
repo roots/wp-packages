@@ -76,6 +76,51 @@ func computeDedupeHash(ipHash string, packageID int64, version, userAgentHash st
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(input)))
 }
 
+// lookupAnyPackageID finds the package ID for a Composer package name whether
+// or not the package is currently active. Ingestion runs after the request,
+// so a package closed in the meantime still gets the installs that arrived
+// while it was active. Returns 0 if no such package exists.
+func lookupAnyPackageID(ctx context.Context, db *sql.DB, composerName string) (int64, error) {
+	parts := strings.SplitN(composerName, "/", 2)
+	if len(parts) != 2 {
+		return 0, nil
+	}
+	pkgType := composer.PackageType(parts[0])
+	if pkgType == "" {
+		return 0, nil
+	}
+	var id int64
+	err := db.QueryRowContext(ctx,
+		`SELECT id FROM packages WHERE type = ? AND name = ?`, pkgType, parts[1],
+	).Scan(&id)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("looking up package %s: %w", composerName, err)
+	}
+	return id, nil
+}
+
+// RecordDirect writes events straight into the main database. It is the
+// fallback when the spool can't be opened; unlike the spool it can lose
+// events if the main database stays locked past busy_timeout.
+func RecordDirect(ctx context.Context, db *sql.DB, events []SpoolEvent, dedupeWindowSeconds int) error {
+	var firstErr error
+	for _, e := range events {
+		id, err := lookupAnyPackageID(ctx, db, e.PackageName)
+		if err == nil && id != 0 {
+			_, err = insertInstallEvent(ctx, db, InstallParams{
+				PackageID: id, Version: e.Version, IPHash: e.IPHash, UserAgentHash: e.UserAgentHash,
+			}, e.ReceivedAt, dedupeWindowSeconds)
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 // LookupPackageID finds the package ID for a Composer package name (e.g. "wp-plugin/akismet").
 // Returns 0 if not found or inactive.
 func LookupPackageID(ctx context.Context, db *sql.DB, composerName string) (int64, error) {

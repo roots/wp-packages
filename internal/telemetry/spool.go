@@ -61,7 +61,10 @@ func OpenSpool(path string) (*Spool, error) {
 
 	if _, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS install_spool (
-			id INTEGER PRIMARY KEY,
+			-- AUTOINCREMENT: ids are never reused, so an ingester's
+			-- "DELETE WHERE id <= last ingested id" can't hit an event spooled
+			-- after a concurrent ingester emptied the table.
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			package_name TEXT NOT NULL,
 			version TEXT NOT NULL,
 			ip_hash TEXT NOT NULL,

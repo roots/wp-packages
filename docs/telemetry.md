@@ -82,12 +82,13 @@ dedupe_hash   = sha256(ip_hash + package_id + version + user_agent_hash)
 
 Composer's notify request times out after 3 seconds and is never retried, so an event not stored while the request is open is lost for good. The main database's write lock is shared with the pipeline and hourly jobs, so `/downloads` never writes to it:
 
-- The handler appends the batch to `install_spool.db` (next to the main database, `synchronous=FULL`) and only then responds. Only the server process opens this file, so nothing else can hold its lock.
-- A background ingester moves spooled events into `install_events` in batches of up to 500, in one main-database transaction per batch, and deletes them from the spool only after that commits. A crash in between replays the batch, which `INSERT OR IGNORE` on `(dedupe_hash, dedupe_bucket)` ignores.
-- On any error (lock timeout, disk, schema) the events stay spooled and the batch is retried with backoff up to 1 minute; the first failure of a streak is reported to Sentry and every retry is logged as `install ingest failed`. Events for unknown or inactive packages are skipped, as before.
-- On shutdown the server drains in-flight requests (which finish spooling) before stopping the ingester; anything still spooled is ingested on the next start.
+- The handler appends the batch (up to 1000 packages; Composer sends every installed package from the repository in one request) to `install_spool.db`, next to the main database (`/srv/wp-packages/shared/storage/install_spool.db` in production, `synchronous=FULL`), and only then responds. Only the server process opens this file, so nothing else can hold its lock, and a client disconnect can't cancel the write.
+- A background ingester, with its own main-database connection so waiting for the write lock never stalls page requests, moves spooled events into `install_events` in batches of up to 500, one main-database transaction per batch, and deletes them from the spool only after that commits. A crash in between replays the batch, which `INSERT OR IGNORE` on `(dedupe_hash, dedupe_bucket)` ignores. Spool ids are `AUTOINCREMENT`, so they're never reused.
+- On any error (lock timeout, disk, schema) the events stay spooled and the batch is retried with backoff up to 1 minute. Failures are logged as `install ingest failed` and reported to Sentry when they start and every 10 minutes while they continue. Names that aren't a known package are skipped; packages closed after the install was received are still counted.
+- On shutdown the server drains in-flight requests (which finish spooling) before stopping the ingester; anything still spooled is ingested on the next start. During a `systemctl restart` the socket stays open and requests queue, so they're only lost if startup takes longer than Composer's 3 seconds.
+- If the spool can't be opened at startup (e.g. a corrupt file), it's moved aside as `install_spool.db.broken-<unix time>` (keeping its events for manual recovery) and a new one is created; if that fails too, the server keeps serving and `/downloads` writes directly to the main database, logging and reporting to Sentry. In that mode events can again be lost to lock contention.
 
-The spool isn't replicated by Litestream; events normally sit in it for well under a second.
+The spool isn't replicated by Litestream; events normally sit in it for well under a second. Don't delete it: after a rollback to a release without the spool, events still in it are ingested (with their original receive time) once a release with the spool is deployed again. To move the server, stop `wppackages` first so the spool drains, or copy it along with the database.
 
 ## Aggregation
 
@@ -116,6 +117,6 @@ Public browser and detail pages expose:
 ## Operational Notes
 
 - The `/downloads` endpoint is lightweight — validates the POST and appends it to the spool.
-- A growing spool (`sqlite3 install_spool.db "SELECT COUNT(*) FROM install_spool"`) or `install ingest failed` log lines mean events are waiting on the main database.
+- A growing spool (`sqlite3 /srv/wp-packages/shared/storage/install_spool.db "SELECT COUNT(*), MIN(received_at) FROM install_spool"`) or `install ingest failed` log lines mean events are waiting on the main database.
 - If the endpoint is down, Composer installs are unaffected (users still download directly from WordPress.org).
 - Stale counters indicate `aggregate-installs` hasn't run — check the timer/cron.

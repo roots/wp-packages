@@ -23,7 +23,10 @@ type downloadEntry struct {
 	Version string `json:"version"`
 }
 
-const maxDownloadsRequestBodyBytes = 1 << 20 // 1 MiB
+const (
+	maxDownloadsRequestBodyBytes = 1 << 20 // 1 MiB
+	maxDownloadsPerRequest       = 1000
+)
 
 func handleDownloads(a *app.App) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -36,10 +39,13 @@ func handleDownloads(a *app.App) http.HandlerFunc {
 			return
 		}
 
-		// Cap batch size
+		// Composer sends every installed package from this repository in one
+		// request, so the cap is only an abuse limit; it must stay well above
+		// any real project's dependency count.
 		downloads := req.Downloads
-		if len(downloads) > 100 {
-			downloads = downloads[:100]
+		if len(downloads) > maxDownloadsPerRequest {
+			a.Logger.Warn("truncating oversized install notification", "count", len(downloads), "kept", maxDownloadsPerRequest)
+			downloads = downloads[:maxDownloadsPerRequest]
 		}
 
 		ip := clientIP(r)
@@ -66,7 +72,14 @@ func handleDownloads(a *app.App) http.HandlerFunc {
 		// the main database's write lock. The background ingester moves
 		// spooled events into install_events. A client disconnect must not
 		// cancel the append.
-		if err := a.InstallSpool.Append(context.WithoutCancel(r.Context()), events); err != nil {
+		ctx := context.WithoutCancel(r.Context())
+		if a.InstallSpool == nil {
+			// Spool unavailable (see ListenAndServe): write directly.
+			if err := telemetry.RecordDirect(ctx, a.DB, events, a.Config.Telemetry.DedupeWindowSeconds); err != nil {
+				a.Logger.Error("failed to record install events without spool", "count", len(events), "error", err)
+				sentry.CaptureException(fmt.Errorf("recording %d install events without spool: %w", len(events), err))
+			}
+		} else if err := a.InstallSpool.Append(ctx, events); err != nil {
 			a.Logger.Error("failed to spool install events; they are lost", "count", len(events), "error", err)
 			sentry.CaptureException(fmt.Errorf("spooling %d install events: %w", len(events), err))
 		}

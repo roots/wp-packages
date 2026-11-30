@@ -368,7 +368,7 @@ SQLite in WAL mode supports safe file-level backups:
 sqlite3 /path/to/wppackages.db ".backup '/path/to/backup.db'"
 ```
 
-Or use filesystem snapshots. The WAL file (`wppackages.db-wal`) must be included in any backup.
+Or use filesystem snapshots. The WAL file (`wppackages.db-wal`) must be included in any backup. `install_spool.db` (install events not yet ingested, normally empty within a second) sits next to it and isn't covered by Litestream; see `docs/telemetry.md`.
 
 ### Runtime Settings
 
