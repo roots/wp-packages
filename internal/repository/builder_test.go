@@ -662,3 +662,65 @@ func TestBuildMatchesSerializePackage(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildBatchesAcrossPages(t *testing.T) {
+	// Exercise batch boundaries that land mid-type, on the plugin→theme
+	// boundary, on a skipped row, and on an exact multiple of the row count.
+	for _, size := range []int{1, 2, 3, 7, 9, 1000} {
+		t.Run(fmt.Sprintf("batch=%d", size), func(t *testing.T) {
+			orig := buildBatchSize
+			buildBatchSize = size
+			t.Cleanup(func() { buildBatchSize = orig })
+
+			database := setupTestDB(t)
+			insert := func(pkgType, name, versions string, active int) {
+				t.Helper()
+				if _, err := database.Exec(`INSERT INTO packages (type, name, display_name, versions_json, is_active, last_sync_run_id, created_at, updated_at)
+					VALUES (?, ?, ?, ?, ?, 1, datetime('now'), datetime('now'))`,
+					pkgType, name, name, versions, active); err != nil {
+					t.Fatalf("inserting %s/%s: %v", pkgType, name, err)
+				}
+			}
+			// Inserted out of (type, name) order, with names that interleave
+			// across types, so a cursor on name or id alone would skip or
+			// repeat rows.
+			insert("plugin", "zzz-plugin", `{"1.0":"https://downloads.wordpress.org/plugin/test.1.0.zip"}`, 1)
+			insert("theme", "aaa-theme", `{"1.0":"https://downloads.wordpress.org/theme/aaa-theme.1.0.zip"}`, 1)
+			// Same slug as a plugin: plugins and themes can share names.
+			insert("theme", "zzz-plugin", `{"1.0":"https://downloads.wordpress.org/theme/zzz-plugin.1.0.zip"}`, 1)
+			for i := range 4 {
+				insert("plugin", fmt.Sprintf("plugin-%d", i), `{"1.0":"https://downloads.wordpress.org/plugin/test.1.0.zip"}`, 1)
+			}
+			insert("plugin", "inactive-plugin", `{"1.0":"https://downloads.wordpress.org/plugin/test.1.0.zip"}`, 0)
+			insert("theme", "theme-a", `{"1.0":"https://downloads.wordpress.org/theme/theme-a.1.0.zip"}`, 1)
+			insert("theme", "theme-b-empty", `{}`, 1) // skipped: theme with no tagged versions
+			insert("theme", "theme-c", `{"1.0":"https://downloads.wordpress.org/theme/theme-c.1.0.zip"}`, 1)
+
+			result, err := Build(context.Background(), database, BuildOpts{
+				OutputDir: t.TempDir(),
+				Logger:    slog.Default(),
+			})
+			if err != nil {
+				t.Fatalf("build failed: %v", err)
+			}
+
+			if result.PackagesTotal != 9 {
+				t.Errorf("packages_total = %d, want 9", result.PackagesTotal)
+			}
+			for _, rel := range []string{
+				"wp-plugin/zzz-plugin.json", "wp-theme/zzz-plugin.json", "wp-theme/aaa-theme.json",
+				"wp-plugin/plugin-0.json", "wp-plugin/plugin-1.json", "wp-plugin/plugin-2.json", "wp-plugin/plugin-3.json",
+				"wp-theme/theme-a.json", "wp-theme/theme-c.json",
+			} {
+				if _, err := os.Stat(filepath.Join(result.BuildDir, "p2", rel)); err != nil {
+					t.Errorf("missing %s", rel)
+				}
+			}
+			for _, rel := range []string{"wp-plugin/inactive-plugin.json", "wp-theme/theme-b-empty.json"} {
+				if _, err := os.Stat(filepath.Join(result.BuildDir, "p2", rel)); !os.IsNotExist(err) {
+					t.Errorf("%s should not be built", rel)
+				}
+			}
+		})
+	}
+}

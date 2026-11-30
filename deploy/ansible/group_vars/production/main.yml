@@ -45,3 +45,7 @@ seeds_file: "{{ app_root }}/current/seeds.yaml"
 pipeline_schedule: "*:0/5"
 aggregate_schedule: hourly
 cleanup_sessions_schedule: daily
+
+# Pipeline failure alerts: alert after this many consecutive failed runs.
+pipeline_alert_failure_threshold: 3
+pipeline_failure_streak_file: "{{ app_root }}/shared/storage/pipeline-failure-streak"

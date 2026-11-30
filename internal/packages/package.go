@@ -769,8 +769,13 @@ func GetStatusChecks(ctx context.Context, db *sql.DB, limit int) ([]StatusCheck,
 	return checks, rows.Err()
 }
 
+// Execer is satisfied by *sql.DB, *sql.Conn and *sql.Tx.
+type Execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
 // RefreshSiteStats recomputes the package_stats row from the packages table.
-func RefreshSiteStats(ctx context.Context, db *sql.DB) error {
+func RefreshSiteStats(ctx context.Context, db Execer) error {
 	_, err := db.ExecContext(ctx, `
 		INSERT OR REPLACE INTO package_stats (id, active_plugins, active_themes, plugin_installs, theme_installs, installs_30d, updated_at)
 		SELECT 1,

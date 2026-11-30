@@ -2,7 +2,13 @@ dbs:
   - path: ${DB_PATH}
     min-checkpoint-page-count: 1000
     checkpoint-interval: 1m
-    truncate-page-n: 0
+    # Emergency brake only. Normally PASSIVE checkpoints complete, the WAL is
+    # restarted, and the app's journal_size_limit (internal/db/db.go) trims
+    # the file. TRUNCATE blocks writers and, unlike PASSIVE, a busy database
+    # during it counts as a sync error (replication backoff), so it should
+    # only fire if checkpoints stop completing. This is Litestream's default
+    # (~500MB at 4KB pages); it was 0 (disabled) after #94.
+    truncate-page-n: 121359
     replicas:
       - type: s3
         bucket: ${LITESTREAM_BUCKET}

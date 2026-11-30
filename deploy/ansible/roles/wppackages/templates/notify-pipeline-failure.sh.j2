@@ -7,14 +7,63 @@ if [ -z "${DISCORD_WEBHOOK_URL:-}" ]; then
 fi
 
 DB="{{ db_path }}"
-LOG="{{ app_root }}/shared/storage/logs/pipeline.log"
+LOG_DIR="{{ app_root }}/shared/storage/logs"
+UNIT="${NOTIFY_UNIT:-unknown}"
 
-BUILD_ID=$(sqlite3 "$DB" "SELECT id FROM builds WHERE status='failed' ORDER BY started_at DESC LIMIT 1;" 2>/dev/null || echo "unknown")
-LOG_TAIL=$(tail -n 10 "$LOG" 2>/dev/null || echo "(no log output)")
+# The pipeline runs every 5 minutes and a single failed run is retried by the
+# next one, so only alert once this many runs in a row have failed, then remind
+# every REMIND_EVERY further failures while it stays broken. The streak is
+# counted per systemd failure in STREAK_FILE, which the pipeline unit deletes
+# (ExecStartPost) whenever a run succeeds.
+FAILURE_THRESHOLD={{ pipeline_alert_failure_threshold | default(3) }}
+REMIND_EVERY=12
+STREAK_FILE="{{ pipeline_failure_streak_file }}"
+
+case "$UNIT" in
+  wppackages-pipeline.service)
+    LOG="$LOG_DIR/pipeline.log"
+
+    PREV=$(cat "$STREAK_FILE" 2>/dev/null || true)
+    case "$PREV" in
+      ''|*[!0-9]*) PREV=0 ;;
+    esac
+    STREAK=$((PREV + 1))
+
+    # If the streak can't be persisted we can't tell repeats apart, so alert
+    # rather than risk staying silent through an outage.
+    if { echo "$STREAK" > "$STREAK_FILE"; } 2>/dev/null; then
+      if [ "$STREAK" -lt "$FAILURE_THRESHOLD" ]; then
+        echo "Pipeline failure $STREAK of $FAILURE_THRESHOLD before alerting, skipping notification"
+        exit 0
+      fi
+      if [ $(( (STREAK - FAILURE_THRESHOLD) % REMIND_EVERY )) -ne 0 ]; then
+        echo "Pipeline still failing ($STREAK in a row), already alerted, skipping notification"
+        exit 0
+      fi
+    fi
+
+    BUILD_ID=$(sqlite3 -readonly -cmd ".timeout 10000" "$DB" "SELECT id FROM builds ORDER BY started_at DESC LIMIT 1;" 2>/dev/null || true)
+    TITLE="Pipeline failed $STREAK times in a row${BUILD_ID:+ (latest build: $BUILD_ID)}"
+    ;;
+  wppackages-check-status.service)
+    LOG="$LOG_DIR/check-status.log"
+    TITLE="Check status failed"
+    ;;
+  *)
+    LOG=""
+    TITLE="$UNIT failed"
+    ;;
+esac
+
+if [ -n "$LOG" ]; then
+  LOG_TAIL=$(tail -n 10 "$LOG" 2>/dev/null || echo "(no log output)")
+else
+  LOG_TAIL="(no log configured for $UNIT)"
+fi
 
 PAYLOAD=$(jq -n \
-  --arg title "Pipeline failed: $BUILD_ID" \
+  --arg title "$TITLE" \
   --arg logs "$LOG_TAIL" \
   '{embeds: [{title: $title, description: ("```\n" + $logs + "\n```"), color: 16711680}]}')
 
-curl -sf --retry 2 --retry-delay 5 --max-time 10 -H "Content-Type: application/json" -d "$PAYLOAD" "$DISCORD_WEBHOOK_URL" || echo "Discord notification failed (unit: ${NOTIFY_UNIT:-unknown}), continuing"
+curl -sf --retry 2 --retry-delay 5 --max-time 10 -H "Content-Type: application/json" -d "$PAYLOAD" "$DISCORD_WEBHOOK_URL" || echo "Discord notification failed (unit: $UNIT), continuing"

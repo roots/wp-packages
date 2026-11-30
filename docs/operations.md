@@ -141,6 +141,8 @@ Configure via systemd timers or cron:
 
 Alternatively, run `wppackages serve --with-scheduler` to handle scheduling in-process.
 
+Failure alerts (`DISCORD_WEBHOOK_URL`): `check-status` alerts on every failed run. A single failed pipeline run is retried by the next one, so the pipeline only alerts once `pipeline_alert_failure_threshold` (Ansible var, default 3) runs in a row have failed, then again every 12 further consecutive failures (about hourly when runs fail quickly) while it stays broken. The streak is kept in `pipeline_failure_streak_file` and reset by any successful run.
+
 ## Global Flags
 
 All commands accept:
@@ -161,7 +163,7 @@ All commands accept:
 | `R2_BUCKET` | R2 bucket name |
 | `R2_ENDPOINT` | R2 S3-compatible endpoint URL |
 | `LITESTREAM_BUCKET` | R2 bucket for Litestream DB backup |
-| `DISCORD_WEBHOOK_URL` | Discord webhook for pipeline failure notifications (optional) |
+| `DISCORD_WEBHOOK_URL` | Discord webhook for pipeline and check-status failure notifications (optional) |
 
 ## Admin Bootstrap
 
@@ -310,6 +312,12 @@ litestream replicate -config /srv/wp-packages/shared/litestream.yml -exec "wppac
 ```
 
 WAL segments are uploaded to R2 every 60 seconds. A full snapshot is taken every 24 hours. Segments older than 24 hours are automatically purged.
+
+### Checkpointing
+
+Litestream owns checkpointing: the app sets `wal_autocheckpoint(0)`, and Litestream runs non-blocking PASSIVE checkpoints every ~1000 pages. When one completes (no reader still needs older frames), the next writer starts the WAL over from the beginning, and the app's `journal_size_limit` (64MB, `internal/db/db.go`) truncates the file back down. Long-lived read transactions prevent checkpoints from completing, so avoid holding a query open across slow work (the build reads packages in batches for this reason).
+
+`truncate-page-n` is an emergency brake at Litestream's default (~500MB of WAL): a blocking TRUNCATE checkpoint that only fires if PASSIVE checkpoints stop completing. It blocks writers while it runs, and a busy database during it puts Litestream's replication into backoff, so it shouldn't trigger in normal operation.
 
 ### Restore locally
 
