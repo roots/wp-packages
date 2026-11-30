@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"strings"
 	"testing"
 
 	wppackagesgo "github.com/roots/wp-packages"
@@ -49,6 +50,19 @@ func TestPackagesFTSFollowsIndexedColumnsOnly(t *testing.T) {
 		t.Fatalf("running migrations: %v", err)
 	}
 
+	// The trigger must stay scoped: a plain AFTER UPDATE would still keep the
+	// index correct (so the checks below pass) but brings back the FTS churn
+	// on every counter update.
+	var triggerSQL string
+	if err := database.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'packages_fts_update'`).Scan(&triggerSQL); err != nil {
+		t.Fatalf("reading trigger: %v", err)
+	}
+	for _, want := range []string{"UPDATE OF name, display_name, description", "WHEN"} {
+		if !strings.Contains(triggerSQL, want) {
+			t.Fatalf("packages_fts_update should contain %q, got:\n%s", want, triggerSQL)
+		}
+	}
+
 	if _, err := database.Exec(`INSERT INTO packages (type, name, display_name, description, versions_json, is_active, created_at, updated_at)
 		VALUES ('plugin', 'acme-widgets', 'Acme Widgets', 'original blurb', '{}', 1, datetime('now'), datetime('now'))`); err != nil {
 		t.Fatalf("inserting package: %v", err)
@@ -62,28 +76,41 @@ func TestPackagesFTSFollowsIndexedColumnsOnly(t *testing.T) {
 		}
 		return n
 	}
-	integrity := func() {
+	// For an external-content table, only integrity-check with rank = 1
+	// compares the index against the packages table.
+	consistent := func(step string) {
 		t.Helper()
-		if _, err := database.Exec(`INSERT INTO packages_fts(packages_fts) VALUES('integrity-check')`); err != nil {
-			t.Fatalf("fts integrity check: %v", err)
+		if _, err := database.Exec(`INSERT INTO packages_fts(packages_fts, rank) VALUES('integrity-check', 1)`); err != nil {
+			t.Fatalf("after %s: FTS index out of sync with packages: %v", step, err)
 		}
 	}
-
-	// Non-indexed columns don't touch the index, and leave it consistent.
-	if _, err := database.Exec(`UPDATE packages SET wp_packages_installs_total = 5, wp_packages_installs_30d = 2, deployed_hash = 'x' WHERE name = 'acme-widgets'`); err != nil {
-		t.Fatalf("updating counters: %v", err)
-	}
-	integrity()
-	if matches("original") != 1 {
-		t.Fatal("expected original description to still be indexed")
+	exec := func(step, query string) {
+		t.Helper()
+		if _, err := database.Exec(query); err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		consistent(step)
 	}
 
-	// Indexed columns resync the index.
-	if _, err := database.Exec(`UPDATE packages SET description = 'replacement blurb', display_name = 'Zephyr Widgets' WHERE name = 'acme-widgets'`); err != nil {
-		t.Fatalf("updating description: %v", err)
+	exec("counter update", `UPDATE packages SET wp_packages_installs_total = 5, wp_packages_installs_30d = 2, deployed_hash = 'x' WHERE id = 1`)
+	exec("unchanged description rewrite", `UPDATE packages SET description = description, display_name = display_name WHERE id = 1`)
+
+	// Each indexed column on its own, so a column missing from the trigger
+	// can't be masked by another column firing it in the same statement.
+	exec("description update", `UPDATE packages SET description = 'replacement blurb' WHERE id = 1`)
+	if matches("original") != 0 || matches("replacement") != 1 {
+		t.Fatal("expected FTS index to follow description")
 	}
-	integrity()
-	if matches("original") != 0 || matches("replacement") != 1 || matches("zephyr") != 1 {
-		t.Fatal("expected FTS index to follow description and display_name changes")
+	exec("display_name update", `UPDATE packages SET display_name = 'Zephyr Widgets' WHERE id = 1`)
+	if matches("acme") != 1 || matches("zephyr") != 1 { // "acme" is still in name
+		t.Fatal("expected FTS index to follow display_name")
+	}
+	exec("name update", `UPDATE packages SET name = 'quasar-widgets' WHERE id = 1`)
+	if matches("acme") != 0 || matches("quasar") != 1 {
+		t.Fatal("expected FTS index to follow name")
+	}
+	exec("display_name to NULL", `UPDATE packages SET display_name = NULL WHERE id = 1`)
+	if matches("zephyr") != 0 {
+		t.Fatal("expected FTS index to drop a cleared display_name")
 	}
 }

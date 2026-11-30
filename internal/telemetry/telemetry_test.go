@@ -559,3 +559,62 @@ func TestAggregateInstalls_EventCommittedDuringLockWaitNotDoubleCounted(t *testi
 		t.Errorf("monthly installs = %d, want 2 (one per event)", sum)
 	}
 }
+
+func TestAggregateInstalls_ResetsOnlyStalePackages(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	if _, err := database.Exec(`INSERT INTO packages (type, name, versions_json, is_active, created_at, updated_at)
+		VALUES ('plugin', 'hello-dolly', '{}', 1, datetime('now'), datetime('now'))`); err != nil {
+		t.Fatalf("inserting package: %v", err)
+	}
+	// Every package starts with nonzero (partly stale) counters.
+	if _, err := database.Exec(`UPDATE packages SET wp_packages_installs_total = 99, wp_packages_installs_30d = 99, last_installed_at = '2026-01-01T00:00:00Z'`); err != nil {
+		t.Fatalf("seeding counters: %v", err)
+	}
+
+	now := time.Now().UTC()
+	recent := now.Add(-24 * time.Hour).Format(time.RFC3339)
+	older := now.AddDate(0, 0, -60).Format(time.RFC3339) // counted in total, not in 30d
+	event := func(pkg int, hash, at string) {
+		t.Helper()
+		if _, err := database.Exec(`INSERT INTO install_events (package_id, version, ip_hash, user_agent_hash, dedupe_bucket, dedupe_hash, created_at) VALUES (?, '1.0', 'a', 'b', 1, ?, ?)`, pkg, hash, at); err != nil {
+			t.Fatalf("inserting event: %v", err)
+		}
+	}
+	event(1, "akismet-1", recent) // akismet: fresh installs
+	event(1, "akismet-2", recent)
+	event(3, "dolly-1", older) // hello-dolly: only installs older than 30 days
+	// astra (2): no installs at all
+
+	result, err := AggregateInstalls(ctx, database)
+	if err != nil {
+		t.Fatalf("aggregate: %v", err)
+	}
+
+	type counters struct {
+		total, recent int
+		last          sql.NullString
+	}
+	get := func(name string) counters {
+		t.Helper()
+		var c counters
+		if err := database.QueryRow(`SELECT wp_packages_installs_total, wp_packages_installs_30d, last_installed_at FROM packages WHERE name = ?`, name).Scan(&c.total, &c.recent, &c.last); err != nil {
+			t.Fatalf("reading %s: %v", name, err)
+		}
+		return c
+	}
+
+	if c := get("akismet"); c.total != 2 || c.recent != 2 || c.last.String != recent {
+		t.Errorf("akismet = %+v, want total 2, 30d 2, last_installed_at %s (must not be reset)", c, recent)
+	}
+	if c := get("astra"); c.total != 0 || c.recent != 0 || c.last.Valid {
+		t.Errorf("astra = %+v, want total 0, 30d 0, last_installed_at NULL (fully stale)", c)
+	}
+	if c := get("hello-dolly"); c.total != 1 || c.recent != 0 || c.last.String != older {
+		t.Errorf("hello-dolly = %+v, want total 1, 30d 0, last_installed_at %s", c, older)
+	}
+	if result.PackagesReset != 2 {
+		t.Errorf("packages_reset = %d, want 2 (astra and hello-dolly 30d)", result.PackagesReset)
+	}
+}
