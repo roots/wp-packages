@@ -11,7 +11,14 @@ import (
 
 func setupTestDB(t *testing.T) *sql.DB {
 	t.Helper()
-	database, err := db.Open(":memory:")
+	return setupTestDBAt(t, ":memory:")
+}
+
+// setupTestDBAt creates the test schema at path; use a file path when a
+// second connection needs to see the same database.
+func setupTestDBAt(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	database, err := db.Open(path)
 	if err != nil {
 		t.Fatalf("opening test db: %v", err)
 	}
@@ -369,10 +376,14 @@ func TestAggregateInstalls_NoNewEvents(t *testing.T) {
 		t.Fatalf("first aggregate: %v", err)
 	}
 
-	// Second run with no new events should be a no-op for monthly
-	_, err = AggregateInstalls(ctx, database)
+	// Second run with no new events should be a no-op for monthly, and
+	// shouldn't rewrite package rows whose counters didn't change.
+	result, err := AggregateInstalls(ctx, database)
 	if err != nil {
 		t.Fatalf("second aggregate: %v", err)
+	}
+	if result.PackagesUpdated != 0 {
+		t.Errorf("packages_updated on unchanged rerun = %d, want 0", result.PackagesUpdated)
 	}
 
 	// Total should still be 1
@@ -441,5 +452,169 @@ func TestAggregateInstalls_PrunesOldEvents(t *testing.T) {
 	_ = database.QueryRow("SELECT COUNT(*) FROM monthly_installs WHERE package_id = 1").Scan(&monthlyCount)
 	if monthlyCount != 2 {
 		t.Errorf("expected 2 monthly rows (data preserved after pruning), got %d", monthlyCount)
+	}
+}
+
+func TestAggregateInstalls_RecordsStepTimings(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/test.db"
+	database := setupTestDBAt(t, path)
+
+	recent := time.Now().UTC().Add(-24 * time.Hour).Format(time.RFC3339)
+	_, _ = database.Exec(`INSERT INTO install_events (package_id, version, ip_hash, user_agent_hash, dedupe_bucket, dedupe_hash, created_at) VALUES (1, '5.0', 'a', 'b', 1, 'h1', ?)`, recent)
+
+	// Another process holds the write lock when aggregation starts; the first
+	// write step should report that wait as lock_wait, not as duration.
+	other, err := db.Open(path)
+	if err != nil {
+		t.Fatalf("opening second connection: %v", err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	holder, err := other.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin holder: %v", err)
+	}
+	const hold = 300 * time.Millisecond
+	go func() {
+		time.Sleep(hold)
+		_ = holder.Rollback()
+	}()
+
+	result, err := AggregateInstalls(ctx, database)
+	if err != nil {
+		t.Fatalf("aggregate: %v", err)
+	}
+
+	want := []string{"incremental", "aggregate_totals", "aggregate_30d", "find_reset_totals", "find_reset_30d", "update_totals", "reset_totals", "update_30d", "reset_30d", "prune", "refresh_site_stats"}
+	if len(result.Steps) != len(want) {
+		t.Fatalf("got %d steps, want %d: %+v", len(result.Steps), len(want), result.Steps)
+	}
+	for i, s := range result.Steps {
+		if s.Name != want[i] {
+			t.Errorf("step %d = %q, want %q", i, s.Name, want[i])
+		}
+	}
+
+	first := result.Steps[0]
+	if !first.Write {
+		t.Errorf("incremental step should be a write")
+	}
+	if first.LockWait < hold/2 {
+		t.Errorf("incremental lock_wait = %v, want >= %v (blocked by holder)", first.LockWait, hold/2)
+	}
+	if first.Duration >= hold/2 {
+		t.Errorf("incremental duration = %v, should not include the lock wait", first.Duration)
+	}
+	if result.Steps[1].Write {
+		t.Errorf("aggregate_totals should not be a write step")
+	}
+}
+
+func TestAggregateInstalls_EventCommittedDuringLockWaitNotDoubleCounted(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/test.db"
+	database := setupTestDBAt(t, path)
+
+	recent := time.Now().UTC().Add(-24 * time.Hour).Format(time.RFC3339)
+	insertEvent := func(e interface {
+		Exec(string, ...any) (sql.Result, error)
+	}, hash string) {
+		t.Helper()
+		if _, err := e.Exec(`INSERT INTO install_events (package_id, version, ip_hash, user_agent_hash, dedupe_bucket, dedupe_hash, created_at) VALUES (1, '5.0', 'a', 'b', 1, ?, ?)`, hash, recent); err != nil {
+			t.Fatalf("inserting event %s: %v", hash, err)
+		}
+	}
+	insertEvent(database, "h1")
+
+	// The server is mid-write when aggregation starts: its event isn't visible
+	// when the watermark is read, but commits while aggregation waits for the
+	// write lock.
+	other, err := db.Open(path)
+	if err != nil {
+		t.Fatalf("opening second connection: %v", err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	holder, err := other.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin holder: %v", err)
+	}
+	insertEvent(holder, "h2")
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		_ = holder.Commit()
+	}()
+
+	if _, err := AggregateInstalls(ctx, database); err != nil {
+		t.Fatalf("first aggregate: %v", err)
+	}
+	if _, err := AggregateInstalls(ctx, database); err != nil {
+		t.Fatalf("second aggregate: %v", err)
+	}
+
+	var sum int
+	if err := database.QueryRow(`SELECT COALESCE(SUM(installs), 0) FROM monthly_installs`).Scan(&sum); err != nil {
+		t.Fatalf("summing monthly installs: %v", err)
+	}
+	if sum != 2 {
+		t.Errorf("monthly installs = %d, want 2 (one per event)", sum)
+	}
+}
+
+func TestAggregateInstalls_ResetsOnlyStalePackages(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	if _, err := database.Exec(`INSERT INTO packages (type, name, versions_json, is_active, created_at, updated_at)
+		VALUES ('plugin', 'hello-dolly', '{}', 1, datetime('now'), datetime('now'))`); err != nil {
+		t.Fatalf("inserting package: %v", err)
+	}
+	// Every package starts with nonzero (partly stale) counters.
+	if _, err := database.Exec(`UPDATE packages SET wp_packages_installs_total = 99, wp_packages_installs_30d = 99, last_installed_at = '2026-01-01T00:00:00Z'`); err != nil {
+		t.Fatalf("seeding counters: %v", err)
+	}
+
+	now := time.Now().UTC()
+	recent := now.Add(-24 * time.Hour).Format(time.RFC3339)
+	older := now.AddDate(0, 0, -60).Format(time.RFC3339) // counted in total, not in 30d
+	event := func(pkg int, hash, at string) {
+		t.Helper()
+		if _, err := database.Exec(`INSERT INTO install_events (package_id, version, ip_hash, user_agent_hash, dedupe_bucket, dedupe_hash, created_at) VALUES (?, '1.0', 'a', 'b', 1, ?, ?)`, pkg, hash, at); err != nil {
+			t.Fatalf("inserting event: %v", err)
+		}
+	}
+	event(1, "akismet-1", recent) // akismet: fresh installs
+	event(1, "akismet-2", recent)
+	event(3, "dolly-1", older) // hello-dolly: only installs older than 30 days
+	// astra (2): no installs at all
+
+	result, err := AggregateInstalls(ctx, database)
+	if err != nil {
+		t.Fatalf("aggregate: %v", err)
+	}
+
+	type counters struct {
+		total, recent int
+		last          sql.NullString
+	}
+	get := func(name string) counters {
+		t.Helper()
+		var c counters
+		if err := database.QueryRow(`SELECT wp_packages_installs_total, wp_packages_installs_30d, last_installed_at FROM packages WHERE name = ?`, name).Scan(&c.total, &c.recent, &c.last); err != nil {
+			t.Fatalf("reading %s: %v", name, err)
+		}
+		return c
+	}
+
+	if c := get("akismet"); c.total != 2 || c.recent != 2 || c.last.String != recent {
+		t.Errorf("akismet = %+v, want total 2, 30d 2, last_installed_at %s (must not be reset)", c, recent)
+	}
+	if c := get("astra"); c.total != 0 || c.recent != 0 || c.last.Valid {
+		t.Errorf("astra = %+v, want total 0, 30d 0, last_installed_at NULL (fully stale)", c)
+	}
+	if c := get("hello-dolly"); c.total != 1 || c.recent != 0 || c.last.String != older {
+		t.Errorf("hello-dolly = %+v, want total 1, 30d 0, last_installed_at %s", c, older)
+	}
+	if result.PackagesReset != 2 {
+		t.Errorf("packages_reset = %d, want 2 (astra and hello-dolly 30d)", result.PackagesReset)
 	}
 }

@@ -90,11 +90,14 @@ func Build(ctx context.Context, db *sql.DB, opts BuildOpts) (*BuildResult, error
 		}
 	}
 
-	// Query active packages
+	// Query active packages. The unary + on is_active stops the planner from
+	// picking the (is_active, type, downloads) index, which would re-sort every
+	// remaining row per batch; this way each batch is a seek on the unique
+	// (type, name) index, which already matches the ORDER BY.
 	query := `SELECT id, type, name, display_name, description, author, homepage,
 		versions_json, current_version, last_committed, trunk_revision,
 		published_times_json
-		FROM packages WHERE is_active = 1`
+		FROM packages WHERE +is_active = 1`
 	args := []any{}
 
 	if snapshotID != nil {
@@ -113,161 +116,159 @@ func Build(ctx context.Context, db *sql.DB, opts BuildOpts) (*BuildResult, error
 		}
 		query += ` AND name IN (` + strings.Join(placeholders, ",") + `)`
 	}
-	query += ` ORDER BY type, name`
-
-	rows, err := db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("querying packages: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
 	var totalPkgs, changedPkgs, artifactCount int
 	var changedPackages []PackageChange
 
-	for rows.Next() {
-		var (
-			id                                         int64
-			pkgType, name                              string
-			displayName, description, author, homepage *string
-			versionsJSON                               string
-			currentVer                                 *string
-			lastCommitted                              *string
-			trunkRevision                              *int64
-			publishedTimesJSON                         *string
-		)
-		if err := rows.Scan(&id, &pkgType, &name, &displayName, &description, &author,
-			&homepage, &versionsJSON, &currentVer, &lastCommitted, &trunkRevision,
-			&publishedTimesJSON); err != nil {
-			return nil, fmt.Errorf("scanning package: %w", err)
-		}
-
-		// Parse versions
-		var versions map[string]string
-		if err := json.Unmarshal([]byte(versionsJSON), &versions); err != nil {
-			opts.Logger.Warn("skipping package with invalid versions_json", "name", name, "error", err)
-			continue
-		}
-		// Defense-in-depth: re-filter versions through normalization so stale
-		// DB rows with invalid versions (e.g. "3.1.0-dev1") never reach artifacts.
-		// Plugins with zero tagged versions still get a ~dev.json; themes are skipped.
-		versions = version.NormalizeVersions(versions)
-
-		composerName := ComposerName(pkgType, name)
-		meta := PackageMeta{}
-		if description != nil {
-			meta.Description = *description
-		}
-		if homepage != nil {
-			meta.Homepage = *homepage
-		}
-		if author != nil {
-			meta.Author = *author
-		}
-		if lastCommitted != nil {
-			meta.LastUpdated = *lastCommitted
-		}
-		meta.TrunkRevision = trunkRevision
-		meta.PublishedTimes = composer.ParsePublishedTimes(publishedTimesJSON)
-
-		// Split versions into tagged (for .json) and build all entries
-		taggedVersions := make(map[string]composer.VersionEntry)
-		for ver, dlURL := range versions {
-			if !strings.HasPrefix(ver, "dev-") {
-				taggedVersions[ver] = ComposerVersion(pkgType, name, ver, dlURL, meta)
-			}
-		}
-
-		// Plugins get a ~dev.json with dev-trunk pointing to SVN trunk.
-		// Themes don't have trunk in SVN so they only get tagged versions.
-		var devVersions map[string]composer.VersionEntry
-		if pkgType == "plugin" {
-			devVersions = map[string]composer.VersionEntry{
-				"dev-trunk": ComposerVersion(pkgType, name, "dev-trunk", "", meta),
-			}
-		}
-
-		// Track whether this package has been marked as changed (avoid double-counting)
-		pkgChanged := false
-
-		// Write p2/<name>.json — tagged versions, or dev-trunk for trunk-only plugins
-		mainVersions := taggedVersions
-		if len(mainVersions) == 0 && devVersions != nil {
-			mainVersions = devVersions
-		}
-		if len(mainVersions) == 0 {
-			// Theme with no tagged versions — skip
-			continue
-		}
-		totalPkgs++
-		pkgPayload := map[string]any{
-			"packages": map[string]any{
-				composerName: composer.VersionList(mainVersions),
-			},
-		}
-		_, data, err := HashJSON(pkgPayload)
+	// Read packages in keyset-paginated batches rather than one query held open
+	// for the whole build. A single streaming query keeps one read snapshot
+	// open for minutes, which stops SQLite (and Litestream) from checkpointing
+	// past it or resetting the WAL. Each batch is fully loaded and its rows
+	// closed before any file I/O happens. Batches don't share one snapshot, so
+	// later batches can see writes made during the build; snapshotID above
+	// still excludes packages synced after the build started, and the
+	// pipeline lock keeps discover/update from running concurrently. Each
+	// package is built from a single row.
+	batches := newPackageBatcher(db, query, args)
+	for {
+		batch, err := batches.next(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("hashing %s: %w", composerName, err)
+			return nil, err
+		}
+		if len(batch) == 0 {
+			break
 		}
 
-		p2Rel := filepath.Join("p2", composerName+".json")
-		p2File := filepath.Join(buildDir, p2Rel)
-		if err := os.WriteFile(p2File, data, 0644); err != nil {
-			return nil, fmt.Errorf("writing %s: %w", p2File, err)
-		}
-		artifactCount++
+		for _, row := range batch {
+			pkgType, name := row.pkgType, row.name
+			description, author, homepage := row.description, row.author, row.homepage
+			versionsJSON, lastCommitted := row.versionsJSON, row.lastCommitted
+			trunkRevision, publishedTimesJSON := row.trunkRevision, row.publishedTimesJSON
 
-		if opts.PreviousBuildDir != "" {
-			prevData, err := os.ReadFile(filepath.Join(opts.PreviousBuildDir, p2Rel))
-			if err != nil || !bytes.Equal(prevData, data) {
-				pkgChanged = true
+			// Parse versions
+			var versions map[string]string
+			if err := json.Unmarshal([]byte(versionsJSON), &versions); err != nil {
+				opts.Logger.Warn("skipping package with invalid versions_json", "name", name, "error", err)
+				continue
 			}
-		} else {
-			pkgChanged = true
-		}
+			// Defense-in-depth: re-filter versions through normalization so stale
+			// DB rows with invalid versions (e.g. "3.1.0-dev1") never reach artifacts.
+			// Plugins with zero tagged versions still get a ~dev.json; themes are skipped.
+			versions = version.NormalizeVersions(versions)
 
-		// Write ~dev.json for plugins only
-		if devVersions != nil {
-			devPayload := map[string]any{
+			composerName := ComposerName(pkgType, name)
+			meta := PackageMeta{}
+			if description != nil {
+				meta.Description = *description
+			}
+			if homepage != nil {
+				meta.Homepage = *homepage
+			}
+			if author != nil {
+				meta.Author = *author
+			}
+			if lastCommitted != nil {
+				meta.LastUpdated = *lastCommitted
+			}
+			meta.TrunkRevision = trunkRevision
+			meta.PublishedTimes = composer.ParsePublishedTimes(publishedTimesJSON)
+
+			// Split versions into tagged (for .json) and build all entries
+			taggedVersions := make(map[string]composer.VersionEntry)
+			for ver, dlURL := range versions {
+				if !strings.HasPrefix(ver, "dev-") {
+					taggedVersions[ver] = ComposerVersion(pkgType, name, ver, dlURL, meta)
+				}
+			}
+
+			// Plugins get a ~dev.json with dev-trunk pointing to SVN trunk.
+			// Themes don't have trunk in SVN so they only get tagged versions.
+			var devVersions map[string]composer.VersionEntry
+			if pkgType == "plugin" {
+				devVersions = map[string]composer.VersionEntry{
+					"dev-trunk": ComposerVersion(pkgType, name, "dev-trunk", "", meta),
+				}
+			}
+
+			// Track whether this package has been marked as changed (avoid double-counting)
+			pkgChanged := false
+
+			// Write p2/<name>.json — tagged versions, or dev-trunk for trunk-only plugins
+			mainVersions := taggedVersions
+			if len(mainVersions) == 0 && devVersions != nil {
+				mainVersions = devVersions
+			}
+			if len(mainVersions) == 0 {
+				// Theme with no tagged versions — skip
+				continue
+			}
+			totalPkgs++
+			pkgPayload := map[string]any{
 				"packages": map[string]any{
-					composerName: composer.VersionList(devVersions),
+					composerName: composer.VersionList(mainVersions),
 				},
 			}
-			_, devData, err := HashJSON(devPayload)
+			_, data, err := HashJSON(pkgPayload)
 			if err != nil {
-				return nil, fmt.Errorf("hashing %s~dev: %w", composerName, err)
+				return nil, fmt.Errorf("hashing %s: %w", composerName, err)
 			}
 
-			devRel := filepath.Join("p2", composerName+"~dev.json")
-			devFile := filepath.Join(buildDir, devRel)
-			if err := os.WriteFile(devFile, devData, 0644); err != nil {
-				return nil, fmt.Errorf("writing %s: %w", devFile, err)
+			p2Rel := filepath.Join("p2", composerName+".json")
+			p2File := filepath.Join(buildDir, p2Rel)
+			if err := os.WriteFile(p2File, data, 0644); err != nil {
+				return nil, fmt.Errorf("writing %s: %w", p2File, err)
 			}
 			artifactCount++
 
-			if !pkgChanged {
-				if opts.PreviousBuildDir != "" {
-					prevData, err := os.ReadFile(filepath.Join(opts.PreviousBuildDir, devRel))
-					if err != nil || !bytes.Equal(prevData, devData) {
-						pkgChanged = true
-					}
-				} else {
+			if opts.PreviousBuildDir != "" {
+				prevData, err := os.ReadFile(filepath.Join(opts.PreviousBuildDir, p2Rel))
+				if err != nil || !bytes.Equal(prevData, data) {
 					pkgChanged = true
 				}
+			} else {
+				pkgChanged = true
+			}
+
+			// Write ~dev.json for plugins only
+			if devVersions != nil {
+				devPayload := map[string]any{
+					"packages": map[string]any{
+						composerName: composer.VersionList(devVersions),
+					},
+				}
+				_, devData, err := HashJSON(devPayload)
+				if err != nil {
+					return nil, fmt.Errorf("hashing %s~dev: %w", composerName, err)
+				}
+
+				devRel := filepath.Join("p2", composerName+"~dev.json")
+				devFile := filepath.Join(buildDir, devRel)
+				if err := os.WriteFile(devFile, devData, 0644); err != nil {
+					return nil, fmt.Errorf("writing %s: %w", devFile, err)
+				}
+				artifactCount++
+
+				if !pkgChanged {
+					if opts.PreviousBuildDir != "" {
+						prevData, err := os.ReadFile(filepath.Join(opts.PreviousBuildDir, devRel))
+						if err != nil || !bytes.Equal(prevData, devData) {
+							pkgChanged = true
+						}
+					} else {
+						pkgChanged = true
+					}
+				}
+			}
+
+			if pkgChanged {
+				changedPkgs++
+				changedPackages = append(changedPackages, PackageChange{Name: composerName, Action: "update"})
+				opts.Logger.Info("package changed", "package", composerName)
+			}
+
+			if totalPkgs%500 == 0 {
+				opts.Logger.Info("build progress", "packages", totalPkgs)
 			}
 		}
-
-		if pkgChanged {
-			changedPkgs++
-			changedPackages = append(changedPackages, PackageChange{Name: composerName, Action: "update"})
-			opts.Logger.Info("package changed", "package", composerName)
-		}
-
-		if totalPkgs%500 == 0 {
-			opts.Logger.Info("build progress", "packages", totalPkgs)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterating packages: %w", err)
 	}
 
 	// Detect deleted packages (only for full builds, not partial).
@@ -448,4 +449,81 @@ func ValidateIntegrity(buildDir string) []string {
 	}
 
 	return nil
+}
+
+// buildBatchSize is how many package rows the build reads per query.
+var buildBatchSize = 1000
+
+// buildRow is one package row as read by the build.
+type buildRow struct {
+	id                                         int64
+	pkgType, name                              string
+	displayName, description, author, homepage *string
+	versionsJSON                               string
+	currentVer                                 *string
+	lastCommitted                              *string
+	trunkRevision                              *int64
+	publishedTimesJSON                         *string
+}
+
+// packageBatcher pages through the build query ordered by (type, name), using
+// the last row of each batch as the keyset cursor for the next.
+type packageBatcher struct {
+	db        *sql.DB
+	query     string
+	args      []any
+	afterType string
+	afterName string
+	started   bool
+	done      bool
+}
+
+func newPackageBatcher(db *sql.DB, query string, args []any) *packageBatcher {
+	return &packageBatcher{db: db, query: query, args: args}
+}
+
+// next returns the next batch of rows, or an empty slice when exhausted.
+func (b *packageBatcher) next(ctx context.Context) ([]buildRow, error) {
+	if b.done {
+		return nil, nil
+	}
+
+	query := b.query
+	args := append([]any{}, b.args...)
+	if b.started {
+		query += ` AND (type, name) > (?, ?)`
+		args = append(args, b.afterType, b.afterName)
+	}
+	query += ` ORDER BY type, name LIMIT ?`
+	args = append(args, buildBatchSize)
+
+	rows, err := b.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("querying packages: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	batch := make([]buildRow, 0, buildBatchSize)
+	for rows.Next() {
+		var r buildRow
+		if err := rows.Scan(&r.id, &r.pkgType, &r.name, &r.displayName, &r.description, &r.author,
+			&r.homepage, &r.versionsJSON, &r.currentVer, &r.lastCommitted, &r.trunkRevision,
+			&r.publishedTimesJSON); err != nil {
+			return nil, fmt.Errorf("scanning package: %w", err)
+		}
+		batch = append(batch, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating packages: %w", err)
+	}
+
+	if len(batch) < buildBatchSize {
+		b.done = true
+	}
+	if len(batch) > 0 {
+		last := batch[len(batch)-1]
+		b.afterType, b.afterName = last.pkgType, last.name
+		b.started = true
+	}
+	return batch, nil
 }

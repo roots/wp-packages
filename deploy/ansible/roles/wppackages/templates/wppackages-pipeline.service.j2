@@ -8,6 +8,9 @@ User=deploy
 Group=www-data
 WorkingDirectory={{ app_root }}/current
 ExecStart={{ app_root }}/current/{{ go_binary_name }} pipeline --discover-source=svn --db {{ db_path }}
+# Runs only after a successful ExecStart: resets the failure streak the
+# notifier uses to suppress one-off failures.
+ExecStartPost=-/bin/rm -f {{ pipeline_failure_streak_file }}
 StandardOutput=append:{{ app_root }}/shared/storage/logs/pipeline.log
 StandardError=append:{{ app_root }}/shared/storage/logs/pipeline.log
 EnvironmentFile={{ app_root }}/shared/.env

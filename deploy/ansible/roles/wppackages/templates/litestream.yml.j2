@@ -2,6 +2,11 @@ dbs:
   - path: {{ db_path }}
     min-checkpoint-page-count: 1000
     checkpoint-interval: 1m
+    # Keep TRUNCATE checkpoints disabled. They block writers, a busy database
+    # during one puts replication into backoff, and when the WAL file has
+    # stale frames past its live end (normal after a WAL restart) Litestream
+    # treats the shrink as an external truncation and takes a full database
+    # snapshot while holding the write lock. See docs/operations.md.
     truncate-page-n: 0
     replica:
       type: s3

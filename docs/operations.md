@@ -141,6 +141,8 @@ Configure via systemd timers or cron:
 
 Alternatively, run `wppackages serve --with-scheduler` to handle scheduling in-process.
 
+Failure alerts (`DISCORD_WEBHOOK_URL`): `check-status` alerts on every failed run. A single failed pipeline run is retried by the next one, so the pipeline only alerts once `pipeline_alert_failure_threshold` (Ansible var, default 3) runs in a row have failed, then again every 12 further consecutive failures (about hourly when runs fail quickly) while it stays broken. The streak is kept in `pipeline_failure_streak_file` and reset by any successful run.
+
 ## Global Flags
 
 All commands accept:
@@ -161,7 +163,7 @@ All commands accept:
 | `R2_BUCKET` | R2 bucket name |
 | `R2_ENDPOINT` | R2 S3-compatible endpoint URL |
 | `LITESTREAM_BUCKET` | R2 bucket for Litestream DB backup |
-| `DISCORD_WEBHOOK_URL` | Discord webhook for pipeline failure notifications (optional) |
+| `DISCORD_WEBHOOK_URL` | Discord webhook for pipeline and check-status failure notifications (optional) |
 
 ## Admin Bootstrap
 
@@ -310,6 +312,23 @@ litestream replicate -config /srv/wp-packages/shared/litestream.yml -exec "wppac
 ```
 
 WAL segments are uploaded to R2 every 60 seconds. A full snapshot is taken every 24 hours. Segments older than 24 hours are automatically purged.
+
+### Checkpointing
+
+Litestream owns checkpointing: the app sets `wal_autocheckpoint(0)`, and Litestream runs non-blocking PASSIVE checkpoints every ~1000 pages. When one completes (no reader still needs older frames), the next write starts the WAL over from the beginning, so the live part of the WAL stays small. Long-lived read transactions prevent checkpoints from completing, so avoid holding a query open across slow work (the build reads packages in batches for this reason).
+
+SQLite never shrinks the WAL *file*, so it stays at its largest-ever size, with stale frames past the live end. Don't shrink it while Litestream is running: TRUNCATE checkpoints (`truncate-page-n`) and `journal_size_limit` both make Litestream see a WAL shorter than its last sync position and take a full database snapshot while holding the write lock, blocking every writer. To reclaim the space, do it while everything is stopped:
+
+```bash
+sudo systemctl stop wppackages-pipeline.timer wppackages-check-status.timer wppackages-aggregate.timer
+# wait for any running pipeline/check-status/aggregate run to finish
+sudo systemctl stop wppackages.socket wppackages litestream   # the socket would otherwise restart the app on the next request
+sqlite3 /srv/wp-packages/shared/storage/wppackages.db "PRAGMA wal_checkpoint(TRUNCATE);"
+sudo systemctl start litestream
+journalctl -u litestream -f   # wait for "snapshot complete": it sees the truncated WAL and takes a fresh snapshot
+sudo systemctl start wppackages.socket wppackages
+sudo systemctl start wppackages-pipeline.timer wppackages-check-status.timer wppackages-aggregate.timer
+```
 
 ### Restore locally
 
