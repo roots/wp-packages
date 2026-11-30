@@ -152,19 +152,3 @@ func TestReadThenWriteTxWaitsForInFlightWriter(t *testing.T) {
 		t.Fatalf("expected tx to see holder's row and insert 101, got max %d", max)
 	}
 }
-
-func TestOpenSetsJournalSizeLimit(t *testing.T) {
-	database, err := Open(t.TempDir() + "/test.db")
-	if err != nil {
-		t.Fatalf("opening db: %v", err)
-	}
-	t.Cleanup(func() { _ = database.Close() })
-
-	var limit int64
-	if err := database.QueryRow(`PRAGMA journal_size_limit`).Scan(&limit); err != nil {
-		t.Fatalf("reading journal_size_limit: %v", err)
-	}
-	if limit != WALSizeLimit {
-		t.Fatalf("journal_size_limit = %d, want %d", limit, WALSizeLimit)
-	}
-}

@@ -315,9 +315,20 @@ WAL segments are uploaded to R2 every 60 seconds. A full snapshot is taken every
 
 ### Checkpointing
 
-Litestream owns checkpointing: the app sets `wal_autocheckpoint(0)`, and Litestream runs non-blocking PASSIVE checkpoints every ~1000 pages. When one completes (no reader still needs older frames), the next writer starts the WAL over from the beginning, and the app's `journal_size_limit` (64MB, `internal/db/db.go`) truncates the file back down. Long-lived read transactions prevent checkpoints from completing, so avoid holding a query open across slow work (the build reads packages in batches for this reason).
+Litestream owns checkpointing: the app sets `wal_autocheckpoint(0)`, and Litestream runs non-blocking PASSIVE checkpoints every ~1000 pages. When one completes (no reader still needs older frames), the next write starts the WAL over from the beginning, so the live part of the WAL stays small. Long-lived read transactions prevent checkpoints from completing, so avoid holding a query open across slow work (the build reads packages in batches for this reason).
 
-`truncate-page-n` is an emergency brake at Litestream's default (~500MB of WAL): a blocking TRUNCATE checkpoint that only fires if PASSIVE checkpoints stop completing. It blocks writers while it runs, and a busy database during it puts Litestream's replication into backoff, so it shouldn't trigger in normal operation.
+SQLite never shrinks the WAL *file*, so it stays at its largest-ever size, with stale frames past the live end. Don't shrink it while Litestream is running: TRUNCATE checkpoints (`truncate-page-n`) and `journal_size_limit` both make Litestream see a WAL shorter than its last sync position and take a full database snapshot while holding the write lock, blocking every writer. To reclaim the space, do it while everything is stopped:
+
+```bash
+sudo systemctl stop wppackages-pipeline.timer wppackages-check-status.timer wppackages-aggregate.timer
+# wait for any running pipeline/check-status/aggregate run to finish
+sudo systemctl stop wppackages.socket wppackages litestream   # the socket would otherwise restart the app on the next request
+sqlite3 /srv/wp-packages/shared/storage/wppackages.db "PRAGMA wal_checkpoint(TRUNCATE);"
+sudo systemctl start litestream
+journalctl -u litestream -f   # wait for "snapshot complete": it sees the truncated WAL and takes a fresh snapshot
+sudo systemctl start wppackages.socket wppackages
+sudo systemctl start wppackages-pipeline.timer wppackages-check-status.timer wppackages-aggregate.timer
+```
 
 ### Restore locally
 
