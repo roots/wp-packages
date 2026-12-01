@@ -77,8 +77,10 @@ func handleDownloads(a *app.App) http.HandlerFunc {
 }
 
 // directRecordTimeout bounds a direct write to the main database when the
-// spool is unavailable, so requests can't pile up behind a long-held lock.
-const directRecordTimeout = 20 * time.Second
+// spool is unavailable, so requests can't pile up behind a long-held lock. It
+// stays under the server's 10s shutdown drain so a restart doesn't cut a
+// direct write off midway.
+const directRecordTimeout = 8 * time.Second
 
 // recordInstalls stores received install events. They go to the spool
 // rather than the main database: Composer gives up after 3 seconds and never
