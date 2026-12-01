@@ -18,6 +18,7 @@ import (
 	apphttp "github.com/roots/wp-packages/internal/http"
 	"github.com/roots/wp-packages/internal/packagist"
 	"github.com/roots/wp-packages/internal/repository"
+	"github.com/roots/wp-packages/internal/telemetry"
 	"github.com/roots/wp-packages/internal/testutil"
 	"github.com/roots/wp-packages/internal/wporg"
 )
@@ -35,11 +36,19 @@ func TestSmoke(t *testing.T) {
 	cfg := &config.Config{
 		Env: "test",
 	}
+	// Exercise the production telemetry path: /downloads spools, the
+	// ingester moves events into install_events.
+	spool, err := telemetry.OpenSpool(filepath.Join(t.TempDir(), "install_spool.db"))
+	if err != nil {
+		t.Fatalf("opening install spool: %v", err)
+	}
+	defer func() { _ = spool.Close() }()
 	a := &app.App{
-		Config:    cfg,
-		DB:        db,
-		Logger:    testLogger(t),
-		Packagist: packagist.NewStubCache(),
+		Config:       cfg,
+		DB:           db,
+		Logger:       testLogger(t),
+		Packagist:    packagist.NewStubCache(),
+		InstallSpool: spool,
 	}
 	router := apphttp.NewRouter(a)
 	srv := httptest.NewUnstartedServer(router)
@@ -226,6 +235,17 @@ func TestSmoke(t *testing.T) {
 	t.Run("install events recorded", func(t *testing.T) {
 		if _, err := exec.LookPath("composer"); err != nil {
 			t.Skip("composer not in PATH — install events require composer install to run first")
+		}
+		pending, err := spool.Len(t.Context())
+		if err != nil {
+			t.Fatalf("reading install spool: %v", err)
+		}
+		if pending == 0 {
+			t.Fatal("no install events spooled — notify-batch may not be reaching the app server")
+		}
+		ingester := &telemetry.Ingester{Spool: spool, DB: db, DedupeWindowSeconds: 3600, Logger: a.Logger}
+		if err := ingester.Drain(t.Context()); err != nil {
+			t.Fatalf("ingesting spooled install events: %v", err)
 		}
 		var count int
 		if err := db.QueryRow("SELECT COUNT(*) FROM install_events").Scan(&count); err != nil {

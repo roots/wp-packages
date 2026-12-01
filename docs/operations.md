@@ -322,7 +322,7 @@ SQLite never shrinks the WAL *file*, so it stays at its largest-ever size, with 
 ```bash
 sudo systemctl stop wppackages-pipeline.timer wppackages-check-status.timer wppackages-aggregate.timer
 # wait for any running pipeline/check-status/aggregate run to finish
-sudo systemctl stop wppackages.socket wppackages litestream   # the socket would otherwise restart the app on the next request
+sudo systemctl stop wppackages.socket wppackages litestream   # the socket would otherwise restart the app on the next request; install notifications sent while it's stopped are lost (Composer doesn't retry), so keep this short
 sqlite3 /srv/wp-packages/shared/storage/wppackages.db "PRAGMA wal_checkpoint(TRUNCATE);"
 sudo systemctl start litestream
 journalctl -u litestream -f   # wait for "snapshot complete": it sees the truncated WAL and takes a fresh snapshot
@@ -368,7 +368,7 @@ SQLite in WAL mode supports safe file-level backups:
 sqlite3 /path/to/wppackages.db ".backup '/path/to/backup.db'"
 ```
 
-Or use filesystem snapshots. The WAL file (`wppackages.db-wal`) must be included in any backup.
+Or use filesystem snapshots. The WAL file (`wppackages.db-wal`) must be included in any backup. `install_spool.db` (install events not yet ingested, normally empty within a second) sits next to it and isn't covered by Litestream; see `docs/telemetry.md`.
 
 ### Runtime Settings
 

@@ -14,6 +14,8 @@ import (
 
 	"github.com/getsentry/sentry-go"
 	"github.com/roots/wp-packages/internal/app"
+	"github.com/roots/wp-packages/internal/db"
+	"github.com/roots/wp-packages/internal/telemetry"
 )
 
 // systemdListener returns a net.Listener from a socket fd passed by systemd
@@ -42,6 +44,48 @@ func systemdListener() (net.Listener, error) {
 }
 
 func ListenAndServe(a *app.App) error {
+	// Install telemetry writes to the main database through its own
+	// connection: while it waits for the write lock (up to busy_timeout), it
+	// must not hold the server's only connection and stall every page.
+	if a.InstallDB == nil {
+		if installDB, err := db.Open(a.Config.DB.Path); err != nil {
+			a.Logger.Error("opening install telemetry connection; sharing the server's", "error", err)
+			sentry.CaptureException(fmt.Errorf("opening install telemetry connection: %w", err))
+		} else {
+			defer func() { _ = installDB.Close() }()
+			a.InstallDB = installDB
+		}
+	}
+
+	if a.InstallSpool == nil {
+		if spool := openInstallSpool(a); spool != nil {
+			defer func() { _ = spool.Close() }()
+			a.InstallSpool = spool
+		}
+	}
+
+	if a.InstallSpool != nil {
+		// Move spooled install events into the main database in the background.
+		ingestCtx, stopIngest := context.WithCancel(context.Background())
+		ingestDone := make(chan struct{})
+		go func() {
+			defer close(ingestDone)
+			(&telemetry.Ingester{
+				Spool:               a.InstallSpool,
+				DB:                  a.TelemetryDB(),
+				DedupeWindowSeconds: a.Config.Telemetry.DedupeWindowSeconds,
+				Logger:              a.Logger,
+			}).Run(ingestCtx)
+		}()
+		// Runs after the server has drained, so in-flight requests finish
+		// spooling first, and before the spool and connection close. Anything
+		// not yet ingested stays in the spool for the next start.
+		defer func() {
+			stopIngest()
+			<-ingestDone
+		}()
+	}
+
 	router := NewRouter(a)
 
 	csrfProtection := http.NewCrossOriginProtection()
@@ -106,5 +150,39 @@ func ListenAndServe(a *app.App) error {
 	}
 
 	a.Logger.Info("server stopped")
+	return nil
+}
+
+// openInstallSpool opens the install spool. A spool that can't be opened must
+// not take the whole site down. A corrupt file is moved aside, keeping
+// whatever it holds for manual recovery (docs/telemetry.md), and a fresh one
+// is created. For anything else (unwritable, disk full, ...) the file is left
+// alone. If there's still no spool, it returns nil and /downloads writes
+// directly to the main database.
+func openInstallSpool(a *app.App) *telemetry.Spool {
+	path := telemetry.SpoolPath(a.Config.DB.Path)
+	spool, err := telemetry.OpenSpool(path)
+	if err == nil {
+		return spool
+	}
+	report := func(msg string, err error) {
+		a.Logger.Error(msg, "path", path, "error", err)
+		sentry.CaptureException(fmt.Errorf("%s: %w", msg, err))
+	}
+
+	if telemetry.IsCorrupt(err) {
+		aside := fmt.Sprintf("%s.broken-%d", path, time.Now().Unix())
+		report("install spool unusable; moving it aside to "+aside, err)
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			if renameErr := os.Rename(path+suffix, aside+suffix); renameErr != nil && !os.IsNotExist(renameErr) {
+				report("moving install spool aside", renameErr)
+			}
+		}
+		if spool, err = telemetry.OpenSpool(path); err == nil {
+			return spool
+		}
+	}
+
+	report("install spool unavailable; recording installs directly to the main database", err)
 	return nil
 }
