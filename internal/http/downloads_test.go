@@ -298,6 +298,92 @@ func TestDownloads_RecordsDirectlyWithoutSpool(t *testing.T) {
 	}
 }
 
+func TestDownloads_RecordsDirectlyWhenSpoolAppendFails(t *testing.T) {
+	a := setupTestApp(t)
+	handler := handleDownloads(a)
+
+	// The spool opened but can't take writes (in production: disk error,
+	// file made unwritable). The events must not be dropped.
+	_ = a.InstallSpool.Close()
+
+	body := `{"downloads":[{"name":"wp-plugin/akismet","version":"5.0"},{"name":"wp-plugin/akismet","version":"6.0"}]}`
+	req := httptest.NewRequest("POST", "/downloads", strings.NewReader(body))
+	req.RemoteAddr = "10.0.0.1:12345"
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	var count int
+	_ = a.DB.QueryRow("SELECT COUNT(*) FROM install_events").Scan(&count)
+	if w.Code != 200 || count != 2 {
+		t.Fatalf("status = %d, install_events = %d; want 200 and 2", w.Code, count)
+	}
+}
+
+func TestDownloads_DoesNotSpoolOtherVendors(t *testing.T) {
+	a := setupTestApp(t)
+	handler := handleDownloads(a)
+
+	body := `{"downloads":[{"name":"acme/thing","version":"1.0"},{"name":"wp-plugin","version":"1.0"},{"name":"wp-plugin/","version":"1.0"},{"name":"wp-plugin/akismet","version":"5.0"}]}`
+	req := httptest.NewRequest("POST", "/downloads", strings.NewReader(body))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	n, err := a.InstallSpool.Len(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("spooled %d events, want 1 (only wp-plugin/akismet)", n)
+	}
+}
+
+func TestOpenInstallSpool_LeavesUnwritableSpoolAlone(t *testing.T) {
+	dir := t.TempDir()
+	a := setupTestApp(t)
+	a.Config.DB.Path = dir + "/wppackages.db"
+	spoolPath := telemetry.SpoolPath(a.Config.DB.Path)
+
+	// A healthy spool with a pending event, then made unwritable (e.g.
+	// created by a root-run serve).
+	s, err := telemetry.OpenSpool(spoolPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(context.Background(), []telemetry.SpoolEvent{{PackageName: "wp-plugin/akismet", Version: "1.0", ReceivedAt: time.Now()}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	if err := os.Chmod(spoolPath, 0444); err != nil {
+		t.Fatal(err)
+	}
+	// SQLite creates -wal and -shm with the main file's permissions.
+	restore := func() {
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			_ = os.Chmod(spoolPath+suffix, 0644)
+		}
+	}
+	t.Cleanup(restore)
+
+	if spool := openInstallSpool(a); spool != nil {
+		_ = spool.Close()
+		t.Fatal("an unwritable spool must not be used")
+	}
+	if aside, _ := filepath.Glob(spoolPath + ".broken-*"); len(aside) != 0 {
+		t.Fatalf("an unwritable but healthy spool was moved aside: %v", aside)
+	}
+
+	// Its pending event is still there once permissions are fixed.
+	restore()
+	s, err = telemetry.OpenSpool(spoolPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if n, _ := s.Len(context.Background()); n != 1 {
+		t.Fatalf("spool has %d events, want the 1 pending", n)
+	}
+}
+
 func TestOpenInstallSpool_MovesCorruptFileAside(t *testing.T) {
 	dir := t.TempDir()
 	a := setupTestApp(t)

@@ -82,13 +82,37 @@ dedupe_hash   = sha256(ip_hash + package_id + version + user_agent_hash)
 
 Composer's notify request times out after 3 seconds and is never retried, so an event not stored while the request is open is lost for good. The main database's write lock is shared with the pipeline and hourly jobs, so `/downloads` never writes to it:
 
-- The handler appends the batch (up to 1000 packages; Composer sends every installed package from the repository in one request) to `install_spool.db`, next to the main database (`/srv/wp-packages/shared/storage/install_spool.db` in production, `synchronous=FULL`), and only then responds. Only the server process opens this file, so nothing else can hold its lock, and a client disconnect can't cancel the write.
-- A background ingester, with its own main-database connection so waiting for the write lock never stalls page requests, moves spooled events into `install_events` in batches of up to 500, one main-database transaction per batch, and deletes them from the spool only after that commits. A crash in between replays the batch, which `INSERT OR IGNORE` on `(dedupe_hash, dedupe_bucket)` ignores. Spool ids are `AUTOINCREMENT`, so they're never reused.
-- On any error (lock timeout, disk, schema) the events stay spooled and the batch is retried with backoff up to 1 minute. Failures are logged as `install ingest failed` and reported to Sentry when they start and every 10 minutes while they continue. Names that aren't a known package are skipped; packages closed after the install was received are still counted.
+- The handler appends the batch (up to 1000 packages; Composer sends every installed package from the repository in one request) to `install_spool.db`, next to the main database (`/srv/wp-packages/shared/storage/install_spool.db` in production, `synchronous=FULL`), and only then responds. Only the server process opens this file, so nothing else can hold its lock, and a client disconnect can't cancel the write. Names outside `wp-plugin/*` and `wp-theme/*` are dropped before they reach disk.
+- A background ingester moves spooled events into `install_events` in batches of up to 500, one main-database transaction per batch, and deletes them from the spool only after that commits. A crash in between replays the batch, which `INSERT OR IGNORE` on `(dedupe_hash, dedupe_bucket)` ignores. Spool ids are `AUTOINCREMENT`, so they're never reused. Install telemetry writes through its own main-database connection, so waiting for the write lock never stalls page requests.
+- On any error (lock timeout, disk, schema) the events stay spooled and the batch is retried with backoff up to 1 minute. Every failure is logged as `install ingest failed`; Sentry gets a report once failures have lasted 2 minutes, and every 10 minutes after that. Names that aren't a known package are skipped. Closed packages are counted (Composer still installs them from existing lock files).
 - On shutdown the server drains in-flight requests (which finish spooling) before stopping the ingester; anything still spooled is ingested on the next start. During a `systemctl restart` the socket stays open and requests queue, so they're only lost if startup takes longer than Composer's 3 seconds.
-- If the spool can't be opened at startup (e.g. a corrupt file), it's moved aside as `install_spool.db.broken-<unix time>` (keeping its events for manual recovery) and a new one is created; if that fails too, the server keeps serving and `/downloads` writes directly to the main database, logging and reporting to Sentry. In that mode events can again be lost to lock contention.
+- At startup the server proves the spool takes writes. If SQLite reports the file corrupt, it's moved aside as `install_spool.db.broken-<unix time>` and a new one is created. For any other failure (wrong owner, disk full) the file is left in place. Either way, if there's no usable spool, or an append fails at runtime, the events are written directly to the main database (on the telemetry connection, giving up after 20 seconds) and the failure is logged and reported to Sentry. In that mode events can again be lost to a long-held lock.
 
-The spool isn't replicated by Litestream; events normally sit in it for well under a second. Don't delete it: after a rollback to a release without the spool, events still in it are ingested (with their original receive time) once a release with the spool is deployed again. To move the server, stop `wppackages` first so the spool drains, or copy it along with the database.
+The spool isn't replicated by Litestream; events normally sit in it for well under a second. Don't delete it: after a rollback to a release without the spool, events still in it are ingested (with their original receive time) once a release with the spool is deployed again.
+
+To check for a backlog: `sqlite3 /srv/wp-packages/shared/storage/install_spool.db 'SELECT COUNT(*) FROM install_spool'`.
+
+To move the server to another host, stop `wppackages.socket` and `wppackages` (the socket restarts the service on the next request otherwise), then copy `install_spool.db` along with the database, or check that the backlog query above returns 0.
+
+If the server reported the spool unusable but left it in place (e.g. `attempt to write a readonly database`), fix the cause, e.g. `chown deploy:www-data /srv/wp-packages/shared/storage/install_spool.db*` (SQLite gives `-wal` and `-shm` the main file's permissions), then `systemctl restart wppackages`; its pending events are ingested on start.
+
+To recover events from a `.broken-*` spool, as the `deploy` user while the server runs:
+
+```bash
+cd /srv/wp-packages/shared/storage
+sqlite3 install_spool.db.broken-<time> ".recover" | sqlite3 /tmp/recovered_spool.db
+sqlite3 /tmp/recovered_spool.db ".tables"
+# If that lists install_spool:
+sqlite3 install_spool.db "ATTACH '/tmp/recovered_spool.db' AS r;
+  INSERT INTO install_spool (package_name, version, ip_hash, user_agent_hash, received_at)
+  SELECT package_name, version, ip_hash, user_agent_hash, received_at FROM r.install_spool;"
+# If it only lists lost_and_found (the schema itself was damaged):
+sqlite3 install_spool.db "ATTACH '/tmp/recovered_spool.db' AS r;
+  INSERT INTO install_spool (package_name, version, ip_hash, user_agent_hash, received_at)
+  SELECT c1, c2, c3, c4, c5 FROM r.lost_and_found WHERE nfield = 6 AND c1 LIKE 'wp-%/%';"
+```
+
+The ingester picks them up within seconds; replaying events that were already ingested is harmless.
 
 ## Aggregation
 

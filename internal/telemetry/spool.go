@@ -3,12 +3,14 @@ package telemetry
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // Spool durably queues install events received by the server until the
@@ -75,7 +77,30 @@ func OpenSpool(path string) (*Spool, error) {
 		return nil, fmt.Errorf("creating spool table: %w", err)
 	}
 
+	// Prove the file takes writes now: SQLite silently opens a file it can't
+	// write (e.g. owned by another user) read-only, and CREATE TABLE IF NOT
+	// EXISTS doesn't write.
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS spool_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("creating spool meta table: %w", err)
+	}
+	if _, err := db.Exec(`INSERT OR REPLACE INTO spool_meta (key, value) VALUES ('opened_at', ?)`, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("writing to spool: %w", err)
+	}
+
 	return &Spool{db: db, notify: make(chan struct{}, 1)}, nil
+}
+
+// IsCorrupt reports whether err means the spool file itself is damaged (as
+// opposed to, say, locked, unwritable, or the disk being full).
+func IsCorrupt(err error) bool {
+	var serr *sqlite.Error
+	if !errors.As(err, &serr) {
+		return false
+	}
+	code := serr.Code() & 0xff // primary result code
+	return code == sqlite3.SQLITE_CORRUPT || code == sqlite3.SQLITE_NOTADB
 }
 
 // Close closes the spool database.

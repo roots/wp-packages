@@ -14,8 +14,10 @@ const (
 	ingestBatchSize  = 500
 	ingestIdlePoll   = 5 * time.Second
 	ingestMaxBackoff = time.Minute
-	// While ingestion keeps failing, report to Sentry again this often so a
-	// stuck backlog can't go quiet after the first event.
+	// A failing ingest is reported to Sentry once it has lasted this long
+	// (shorter waits on a busy main database lose nothing and resolve on
+	// their own), then again this often so a stuck backlog can't go quiet.
+	ingestReportAfter = 2 * time.Minute
 	ingestReportEvery = 10 * time.Minute
 )
 
@@ -52,14 +54,15 @@ func (in *Ingester) Run(ctx context.Context) {
 			in.Logger.Error("install ingest failed; events stay spooled and will be retried",
 				"error", err, "pending", pending, "retry_in", backoff)
 			if !failing {
+				failing = true
 				failingSince = time.Now()
+				lastReport = time.Time{}
 			}
-			if !failing || time.Since(lastReport) >= ingestReportEvery {
+			if time.Since(failingSince) >= ingestReportAfter && time.Since(lastReport) >= ingestReportEvery {
 				sentry.CaptureException(fmt.Errorf("install ingest failing for %s (%d pending): %w",
 					time.Since(failingSince).Round(time.Second), pending, err))
 				lastReport = time.Now()
 			}
-			failing = true
 			if !sleepCtx(ctx, backoff) {
 				return
 			}
@@ -105,46 +108,16 @@ func (in *Ingester) ingestBatch(ctx context.Context) (int, error) {
 		return 0, err
 	}
 
-	// Resolve package IDs before taking the write lock. Names that aren't a
-	// known package (typos, other repositories, junk) are skipped.
-	ids := make(map[string]int64)
-	for _, e := range events {
-		if _, ok := ids[e.PackageName]; ok {
-			continue
-		}
-		id, err := lookupAnyPackageID(ctx, in.DB, e.PackageName)
-		if err != nil {
-			return 0, err
-		}
-		ids[e.PackageName] = id
+	// Names that aren't a known package (typos, other repositories, junk) are
+	// skipped.
+	spooled := make([]SpoolEvent, len(events))
+	for i, e := range events {
+		spooled[i] = e.SpoolEvent
 	}
-
-	tx, err := in.DB.BeginTx(ctx, nil)
+	skipped, err := insertEvents(ctx, in.DB, spooled, in.DedupeWindowSeconds)
 	if err != nil {
-		return 0, fmt.Errorf("beginning ingest transaction: %w", err)
+		return 0, err
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	skipped := 0
-	for _, e := range events {
-		pkgID := ids[e.PackageName]
-		if pkgID == 0 {
-			skipped++
-			continue
-		}
-		if _, err := insertInstallEvent(ctx, tx, InstallParams{
-			PackageID:     pkgID,
-			Version:       e.Version,
-			IPHash:        e.IPHash,
-			UserAgentHash: e.UserAgentHash,
-		}, e.ReceivedAt, in.DedupeWindowSeconds); err != nil {
-			return 0, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("committing ingest transaction: %w", err)
-	}
-
 	if skipped > 0 {
 		in.Logger.Debug("skipped install events for unknown packages", "count", skipped)
 	}

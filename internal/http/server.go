@@ -44,6 +44,19 @@ func systemdListener() (net.Listener, error) {
 }
 
 func ListenAndServe(a *app.App) error {
+	// Install telemetry writes to the main database through its own
+	// connection: while it waits for the write lock (up to busy_timeout), it
+	// must not hold the server's only connection and stall every page.
+	if a.InstallDB == nil {
+		if installDB, err := db.Open(a.Config.DB.Path); err != nil {
+			a.Logger.Error("opening install telemetry connection; sharing the server's", "error", err)
+			sentry.CaptureException(fmt.Errorf("opening install telemetry connection: %w", err))
+		} else {
+			defer func() { _ = installDB.Close() }()
+			a.InstallDB = installDB
+		}
+	}
+
 	if a.InstallSpool == nil {
 		if spool := openInstallSpool(a); spool != nil {
 			defer func() { _ = spool.Close() }()
@@ -52,15 +65,6 @@ func ListenAndServe(a *app.App) error {
 	}
 
 	if a.InstallSpool != nil {
-		// The ingester gets its own main-database connection: while it waits
-		// for the write lock (up to busy_timeout), it must not hold the
-		// server's only connection and stall every page.
-		ingestDB, err := db.Open(a.Config.DB.Path)
-		if err != nil {
-			return fmt.Errorf("opening database for install ingester: %w", err)
-		}
-		defer func() { _ = ingestDB.Close() }()
-
 		// Move spooled install events into the main database in the background.
 		ingestCtx, stopIngest := context.WithCancel(context.Background())
 		ingestDone := make(chan struct{})
@@ -68,14 +72,14 @@ func ListenAndServe(a *app.App) error {
 			defer close(ingestDone)
 			(&telemetry.Ingester{
 				Spool:               a.InstallSpool,
-				DB:                  ingestDB,
+				DB:                  a.TelemetryDB(),
 				DedupeWindowSeconds: a.Config.Telemetry.DedupeWindowSeconds,
 				Logger:              a.Logger,
 			}).Run(ingestCtx)
 		}()
 		// Runs after the server has drained, so in-flight requests finish
-		// spooling first. Anything not yet ingested stays in the spool for the
-		// next start.
+		// spooling first, and before the spool and connection close. Anything
+		// not yet ingested stays in the spool for the next start.
 		defer func() {
 			stopIngest()
 			<-ingestDone
@@ -149,11 +153,12 @@ func ListenAndServe(a *app.App) error {
 	return nil
 }
 
-// openInstallSpool opens the install spool. A spool that can't be opened
-// (e.g. a corrupt file) must not take the whole site down: the file is moved
-// aside, keeping any events in it for manual recovery, and a fresh one is
-// created. If that fails too, it returns nil and /downloads writes directly
-// to the main database.
+// openInstallSpool opens the install spool. A spool that can't be opened must
+// not take the whole site down. A corrupt file is moved aside, keeping
+// whatever it holds for manual recovery (docs/telemetry.md), and a fresh one
+// is created. For anything else (unwritable, disk full, ...) the file is left
+// alone. If there's still no spool, it returns nil and /downloads writes
+// directly to the main database.
 func openInstallSpool(a *app.App) *telemetry.Spool {
 	path := telemetry.SpoolPath(a.Config.DB.Path)
 	spool, err := telemetry.OpenSpool(path)
@@ -165,7 +170,7 @@ func openInstallSpool(a *app.App) *telemetry.Spool {
 		sentry.CaptureException(fmt.Errorf("%s: %w", msg, err))
 	}
 
-	if _, statErr := os.Stat(path); statErr == nil {
+	if telemetry.IsCorrupt(err) {
 		aside := fmt.Sprintf("%s.broken-%d", path, time.Now().Unix())
 		report("install spool unusable; moving it aside to "+aside, err)
 		for _, suffix := range []string{"", "-wal", "-shm"} {

@@ -76,10 +76,18 @@ func computeDedupeHash(ipHash string, packageID int64, version, userAgentHash st
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(input)))
 }
 
+// IsPackageName reports whether a Composer name could be a WP Packages
+// package (wp-plugin/* or wp-theme/*), without touching the database.
+func IsPackageName(composerName string) bool {
+	vendor, slug, ok := strings.Cut(composerName, "/")
+	return ok && slug != "" && composer.PackageType(vendor) != ""
+}
+
 // lookupAnyPackageID finds the package ID for a Composer package name whether
-// or not the package is currently active. Ingestion runs after the request,
-// so a package closed in the meantime still gets the installs that arrived
-// while it was active. Returns 0 if no such package exists.
+// or not the package is currently active: a closed package is still installed
+// from existing lock files, and one closed between receipt and ingestion
+// still gets the installs that arrived while it was active. Returns 0 if no
+// such package exists.
 func lookupAnyPackageID(ctx context.Context, db *sql.DB, composerName string) (int64, error) {
 	parts := strings.SplitN(composerName, "/", 2)
 	if len(parts) != 2 {
@@ -103,22 +111,54 @@ func lookupAnyPackageID(ctx context.Context, db *sql.DB, composerName string) (i
 }
 
 // RecordDirect writes events straight into the main database. It is the
-// fallback when the spool can't be opened; unlike the spool it can lose
-// events if the main database stays locked past busy_timeout.
+// fallback when the spool is unavailable; unlike the spool it loses the
+// events if the main database stays locked until ctx ends.
 func RecordDirect(ctx context.Context, db *sql.DB, events []SpoolEvent, dedupeWindowSeconds int) error {
-	var firstErr error
+	_, err := insertEvents(ctx, db, events, dedupeWindowSeconds)
+	return err
+}
+
+// insertEvents writes events into install_events in one transaction, after
+// resolving package IDs outside it. Events for names that aren't a known
+// package are skipped and counted.
+func insertEvents(ctx context.Context, db *sql.DB, events []SpoolEvent, dedupeWindowSeconds int) (skipped int, err error) {
+	ids := make(map[string]int64)
 	for _, e := range events {
-		id, err := lookupAnyPackageID(ctx, db, e.PackageName)
-		if err == nil && id != 0 {
-			_, err = insertInstallEvent(ctx, db, InstallParams{
-				PackageID: id, Version: e.Version, IPHash: e.IPHash, UserAgentHash: e.UserAgentHash,
-			}, e.ReceivedAt, dedupeWindowSeconds)
+		if _, ok := ids[e.PackageName]; ok {
+			continue
 		}
-		if err != nil && firstErr == nil {
-			firstErr = err
+		id, err := lookupAnyPackageID(ctx, db, e.PackageName)
+		if err != nil {
+			return 0, err
+		}
+		ids[e.PackageName] = id
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("beginning install events transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, e := range events {
+		pkgID := ids[e.PackageName]
+		if pkgID == 0 {
+			skipped++
+			continue
+		}
+		if _, err := insertInstallEvent(ctx, tx, InstallParams{
+			PackageID:     pkgID,
+			Version:       e.Version,
+			IPHash:        e.IPHash,
+			UserAgentHash: e.UserAgentHash,
+		}, e.ReceivedAt, dedupeWindowSeconds); err != nil {
+			return 0, err
 		}
 	}
-	return firstErr
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("committing install events transaction: %w", err)
+	}
+	return skipped, nil
 }
 
 // LookupPackageID finds the package ID for a Composer package name (e.g. "wp-plugin/akismet").
