@@ -215,3 +215,34 @@ func TestIngester_RecordsInstallsForPackagesClosedSinceReceipt(t *testing.T) {
 		t.Fatalf("install_events = %d, want 1", n)
 	}
 }
+
+func TestIngester_JunkOnlyBatchSkipsWriteLock(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/test.db"
+	database := setupTestDBAt(t, path)
+	s := setupSpool(t)
+
+	// Another process holds the main database's write lock.
+	other, err := db.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	holder, err := other.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback() }()
+
+	if err := s.Append(ctx, []SpoolEvent{{PackageName: "wp-plugin/nope", Version: "1.0", IPHash: "ip", UserAgentHash: "ua", ReceivedAt: time.Now()}}); err != nil {
+		t.Fatal(err)
+	}
+	drainCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := newIngester(s, database).Drain(drainCtx); err != nil {
+		t.Fatalf("a batch of unknown names should drain without the write lock: %v", err)
+	}
+	if n := spoolLen(t, s); n != 0 {
+		t.Fatalf("spool = %d, want 0", n)
+	}
+}

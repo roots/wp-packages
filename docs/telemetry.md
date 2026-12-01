@@ -85,7 +85,7 @@ Composer's notify request times out after 3 seconds and is never retried, so an 
 - The handler appends the batch (up to 1000 packages; Composer sends every installed package from the repository in one request) to `install_spool.db`, next to the main database (`/srv/wp-packages/shared/storage/install_spool.db` in production, `synchronous=FULL`), and only then responds. Only the server process opens this file, so nothing else can hold its lock, and a client disconnect can't cancel the write. Names outside `wp-plugin/*` and `wp-theme/*` are dropped before they reach disk.
 - A background ingester moves spooled events into `install_events` in batches of up to 500, one main-database transaction per batch, and deletes them from the spool only after that commits. A crash in between replays the batch, which `INSERT OR IGNORE` on `(dedupe_hash, dedupe_bucket)` ignores. Spool ids are `AUTOINCREMENT`, so they're never reused. Install telemetry writes through its own main-database connection, so waiting for the write lock doesn't stall page requests. (If that connection can't be opened at startup, it shares the server's and logs an error; pages can then stall while the pipeline holds the lock.)
 - On any error (lock timeout, disk, schema) the events stay spooled and the batch is retried with backoff up to 1 minute. Every failure is logged as `install ingest failed`; Sentry gets a report once failures have lasted 2 minutes, and every 10 minutes after that. Names that aren't a known package are skipped. Closed packages are counted (Composer still installs them from existing lock files).
-- On shutdown the server drains in-flight requests (which finish spooling) before stopping the ingester; anything still spooled is ingested on the next start. During a `systemctl restart` the socket stays open and requests queue, so they're only lost if startup takes longer than Composer's 3 seconds.
+- On shutdown the server drains in-flight requests (which finish spooling) before stopping the ingester; anything still spooled is ingested on the next start. During a `systemctl restart` the socket stays open and requests queue until the new process starts. The old one first waits up to 10 seconds for in-flight requests, so a request queued behind a slow page can still pass Composer's 3-second limit and be lost.
 - At startup the server proves the spool takes writes. If SQLite reports the file corrupt, it's moved aside as `install_spool.db.broken-<unix time>` and a new one is created. For any other failure (wrong owner, disk full) the file is left in place. Either way, if there's no usable spool, or an append fails at runtime, the events are written directly to the main database (on the telemetry connection, giving up after 8 seconds so a restart never cuts one off) and the failure is logged and reported to Sentry. In that mode events can again be lost to a long-held lock.
 
 The spool isn't replicated by Litestream; events normally sit in it for well under a second. Don't delete it: after a rollback to a release without the spool, events still in it are ingested (with their original receive time) once a release with the spool is deployed again.
@@ -96,20 +96,21 @@ To move the server to another host, stop `wppackages.socket` and `wppackages` (t
 
 If the server reported the spool unusable but left it in place (e.g. `attempt to write a readonly database`), fix the cause, e.g. `chown deploy:www-data /srv/wp-packages/shared/storage/install_spool.db*` (SQLite gives `-wal` and `-shm` the main file's permissions), then `systemctl restart wppackages`; its pending events are ingested on start.
 
-To recover events from a `.broken-*` spool, as the `deploy` user while the server runs:
+To recover events from a `.broken-*` spool (at most what was waiting when it broke, normally under a second's worth): Ubuntu's `sqlite3` can't run `.recover`, so do that step on a machine whose `sqlite3` can (Homebrew's works), then insert the rows on the server.
 
 ```bash
-cd /srv/wp-packages/shared/storage
-sqlite3 install_spool.db.broken-<time> ".recover" | sqlite3 /tmp/recovered_spool.db
-sqlite3 /tmp/recovered_spool.db ".tables"
-# If that lists install_spool:
-sqlite3 install_spool.db "ATTACH '/tmp/recovered_spool.db' AS r;
+# Locally
+scp deploy@<host>:/srv/wp-packages/shared/storage/install_spool.db.broken-<time> broken.db
+sqlite3 broken.db ".recover" | sqlite3 recovered.db
+sqlite3 recovered.db ".tables"
+# Only if that lists lost_and_found but not install_spool (the schema itself was damaged):
+sqlite3 recovered.db "CREATE TABLE install_spool AS SELECT c1 AS package_name, c2 AS version, c3 AS ip_hash, c4 AS user_agent_hash, c5 AS received_at FROM lost_and_found WHERE nfield = 6 AND c1 LIKE 'wp-%/%';"
+scp recovered.db deploy@<host>:/tmp/recovered_spool.db
+
+# On the server, as deploy, while it runs
+sqlite3 /srv/wp-packages/shared/storage/install_spool.db "ATTACH '/tmp/recovered_spool.db' AS r;
   INSERT INTO install_spool (package_name, version, ip_hash, user_agent_hash, received_at)
   SELECT package_name, version, ip_hash, user_agent_hash, received_at FROM r.install_spool;"
-# If it only lists lost_and_found (the schema itself was damaged):
-sqlite3 install_spool.db "ATTACH '/tmp/recovered_spool.db' AS r;
-  INSERT INTO install_spool (package_name, version, ip_hash, user_agent_hash, received_at)
-  SELECT c1, c2, c3, c4, c5 FROM r.lost_and_found WHERE nfield = 6 AND c1 LIKE 'wp-%/%';"
 ```
 
 The ingester picks them up within seconds; replaying events that were already ingested is harmless.

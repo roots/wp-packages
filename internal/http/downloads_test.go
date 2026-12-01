@@ -319,11 +319,15 @@ func TestDownloads_RecordsDirectlyWhenSpoolAppendFails(t *testing.T) {
 	}
 }
 
-func TestDownloads_DoesNotSpoolOtherVendors(t *testing.T) {
+func TestDownloads_DoesNotSpoolInvalidEntries(t *testing.T) {
 	a := setupTestApp(t)
 	handler := handleDownloads(a)
 
-	body := `{"downloads":[{"name":"acme/thing","version":"1.0"},{"name":"wp-plugin","version":"1.0"},{"name":"wp-plugin/","version":"1.0"},{"name":"wp-plugin/akismet","version":"5.0"}]}`
+	longVersion := strings.Repeat("9", maxVersionLength+1)
+	longName := "wp-plugin/" + strings.Repeat("a", maxPackageNameLength)
+	body := `{"downloads":[{"name":"acme/thing","version":"1.0"},{"name":"wp-plugin","version":"1.0"},{"name":"wp-plugin/","version":"1.0"},` +
+		`{"name":"wp-plugin/akismet","version":"` + longVersion + `"},{"name":"` + longName + `","version":"1.0"},` +
+		`{"name":"wp-plugin/akismet","version":"5.0"}]}`
 	req := httptest.NewRequest("POST", "/downloads", strings.NewReader(body))
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)

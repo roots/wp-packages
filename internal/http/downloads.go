@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/getsentry/sentry-go"
@@ -26,6 +27,11 @@ type downloadEntry struct {
 const (
 	maxDownloadsRequestBodyBytes = 1 << 20 // 1 MiB
 	maxDownloadsPerRequest       = 1000
+	// Real names top out around 140 characters and versions around 20; the
+	// limits keep hostile payloads from bloating the spool and the
+	// ingester's batches.
+	maxPackageNameLength = 255
+	maxVersionLength     = 128
 )
 
 func handleDownloads(a *app.App) http.HandlerFunc {
@@ -56,7 +62,8 @@ func handleDownloads(a *app.App) http.HandlerFunc {
 		events := make([]telemetry.SpoolEvent, 0, len(downloads))
 		for _, dl := range downloads {
 			// Names from other vendors can never be counted; don't put them on disk.
-			if dl.Version == "" || !telemetry.IsPackageName(dl.Name) {
+			if dl.Version == "" || len(dl.Version) > maxVersionLength ||
+				len(dl.Name) > maxPackageNameLength || !telemetry.IsPackageName(dl.Name) {
 				continue
 			}
 			events = append(events, telemetry.SpoolEvent{
@@ -98,15 +105,31 @@ func recordInstalls(ctx context.Context, a *app.App, events []telemetry.SpoolEve
 			return
 		}
 		a.Logger.Error("failed to spool install events; recording directly", "count", len(events), "error", err)
-		sentry.CaptureException(fmt.Errorf("spooling %d install events: %w", len(events), err))
+		reportThrottled(&lastSpoolFailureReport, fmt.Errorf("spooling %d install events: %w", len(events), err))
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, directRecordTimeout)
 	defer cancel()
 	if err := telemetry.RecordDirect(ctx, a.TelemetryDB(), events, a.Config.Telemetry.DedupeWindowSeconds); err != nil {
 		a.Logger.Error("failed to record install events; they are lost", "count", len(events), "error", err)
-		sentry.CaptureException(fmt.Errorf("recording %d install events directly: %w", len(events), err))
+		reportThrottled(&lastDirectFailureReport, fmt.Errorf("recording %d install events directly: %w", len(events), err))
 	}
+}
+
+// A failure on the /downloads path tends to repeat on every request, so each
+// kind is reported to Sentry at most once a minute; every occurrence is
+// still logged.
+const installFailureReportEvery = time.Minute
+
+var lastSpoolFailureReport, lastDirectFailureReport atomic.Int64
+
+func reportThrottled(last *atomic.Int64, err error) {
+	now := time.Now().UnixNano()
+	prev := last.Load()
+	if now-prev < int64(installFailureReportEvery) || !last.CompareAndSwap(prev, now) {
+		return
+	}
+	sentry.CaptureException(err)
 }
 
 // clientIP extracts the IP address from RemoteAddr, stripping the port.

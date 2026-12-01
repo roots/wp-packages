@@ -133,6 +133,16 @@ func insertEvents(ctx context.Context, db *sql.DB, events []SpoolEvent, dedupeWi
 		}
 		ids[e.PackageName] = id
 	}
+	known := 0
+	for _, id := range ids {
+		if id != 0 {
+			known++
+		}
+	}
+	if known == 0 {
+		// Nothing to write; don't take the main database's write lock.
+		return len(events), nil
+	}
 
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
