@@ -344,6 +344,13 @@ func BatchUpsertShellPackages(ctx context.Context, db *sql.DB, entries []ShellEn
 	if err != nil {
 		return err
 	}
+	return writeShellEntries(ctx, db, entries)
+}
+
+// writeShellEntries upserts entries in one transaction. Its SQL guard is
+// what keeps last_committed from moving backwards if a row changed after
+// shellEntriesNeedingWrite read it.
+func writeShellEntries(ctx context.Context, db *sql.DB, entries []ShellEntry) error {
 	if len(entries) == 0 {
 		return nil
 	}

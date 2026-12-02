@@ -744,10 +744,72 @@ func TestUpsertShellPackage_UnchangedKeepsUpdatedAt(t *testing.T) {
 	if err := UpsertShellPackage(ctx, database, "plugin", "akismet", nil); err != nil {
 		t.Fatal(err)
 	}
-	var updated string
-	_ = database.QueryRow(`SELECT updated_at FROM packages WHERE name = 'akismet'`).Scan(&updated)
-	if updated != old {
-		t.Errorf("updated_at bumped to %s with nothing changed", updated)
+	older := lc.AddDate(0, -1, 0)
+	if err := UpsertShellPackage(ctx, database, "plugin", "akismet", &older); err != nil {
+		t.Fatal(err)
+	}
+	assertShellRow(t, database, "akismet", "2026-01-15T00:00:00Z", old)
+
+	if _, err := database.Exec(`UPDATE packages SET permanently_closed = 1, is_active = 0`); err != nil {
+		t.Fatal(err)
+	}
+	newer := lc.AddDate(0, 1, 0)
+	if err := UpsertShellPackage(ctx, database, "plugin", "akismet", &newer); err != nil {
+		t.Fatal(err)
+	}
+	assertShellRow(t, database, "akismet", "2026-01-15T00:00:00Z", old)
+}
+
+// The write step must not trust the prefilter: a row can change between the
+// read and the write, so the SQL itself has to refuse no-op and backwards
+// updates.
+func TestWriteShellEntries_GuardsWithoutPrefilter(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	lc := time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC)
+	if err := writeShellEntries(ctx, database, []ShellEntry{
+		{Type: "plugin", Name: "a", LastCommitted: &lc},
+		{Type: "plugin", Name: "b", LastCommitted: &lc},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const old = "2020-01-01T00:00:00Z"
+	if _, err := database.Exec(`UPDATE packages SET updated_at = ?`, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE packages SET permanently_closed = 1, is_active = 0 WHERE name = 'b'`); err != nil {
+		t.Fatal(err)
+	}
+
+	older := lc.AddDate(0, -1, 0)
+	newer := lc.AddDate(0, 1, 0)
+	for _, e := range []ShellEntry{
+		{Type: "plugin", Name: "a", LastCommitted: &older},
+		{Type: "plugin", Name: "a"},
+		{Type: "plugin", Name: "a", LastCommitted: &lc},
+		{Type: "plugin", Name: "b", LastCommitted: &newer},
+	} {
+		if err := writeShellEntries(ctx, database, []ShellEntry{e}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertShellRow(t, database, "a", "2026-01-15T00:00:00Z", old)
+	assertShellRow(t, database, "b", "2026-01-15T00:00:00Z", old)
+}
+
+func assertShellRow(t *testing.T, database *sql.DB, name, wantLastCommitted, wantUpdated string) {
+	t.Helper()
+	var lastCommitted, updated string
+	if err := database.QueryRow(`SELECT COALESCE(last_committed, ''), updated_at FROM packages WHERE type = 'plugin' AND name = ?`, name).
+		Scan(&lastCommitted, &updated); err != nil {
+		t.Fatal(err)
+	}
+	if lastCommitted != wantLastCommitted {
+		t.Errorf("%s: last_committed = %q, want %q", name, lastCommitted, wantLastCommitted)
+	}
+	if updated != wantUpdated {
+		t.Errorf("%s: updated_at = %q, want %q", name, updated, wantUpdated)
 	}
 }
 
