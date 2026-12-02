@@ -306,7 +306,8 @@ func UpsertPackage(ctx context.Context, db *sql.DB, pkg *Package) error {
 }
 
 // UpsertShellPackage creates a minimal package record (for SVN discovery) or
-// updates last_committed if the new date is more recent.
+// updates last_committed if the new date is more recent. An existing package
+// is left untouched otherwise, so updated_at only moves on a real change.
 func UpsertShellPackage(ctx context.Context, db *sql.DB, pkgType, name string, lastCommitted *time.Time) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 
@@ -314,13 +315,10 @@ func UpsertShellPackage(ctx context.Context, db *sql.DB, pkgType, name string, l
 		INSERT INTO packages (type, name, last_committed, is_active, versions_json, created_at, updated_at)
 		VALUES (?, ?, ?, 1, '{}', ?, ?)
 		ON CONFLICT(type, name) DO UPDATE SET
-			last_committed = CASE
-				WHEN excluded.last_committed > COALESCE(packages.last_committed, '')
-				THEN excluded.last_committed
-				ELSE packages.last_committed
-			END,
+			last_committed = excluded.last_committed,
 			updated_at = excluded.updated_at
-		WHERE packages.permanently_closed = 0`,
+		WHERE packages.permanently_closed = 0
+			AND excluded.last_committed > COALESCE(packages.last_committed, '')`,
 		pkgType, name, timeStr(lastCommitted), now, now,
 	)
 	if err != nil {
@@ -336,8 +334,16 @@ type ShellEntry struct {
 	LastCommitted *time.Time
 }
 
-// BatchUpsertShellPackages inserts or updates shell package records in a single transaction.
+// BatchUpsertShellPackages inserts new shell package records and moves
+// last_committed forward on existing ones, in a single transaction. Entries
+// that wouldn't change anything are filtered out first with a read, so a batch
+// of already-known packages (most of every SVN discovery run) never takes the
+// write lock and never bumps updated_at.
 func BatchUpsertShellPackages(ctx context.Context, db *sql.DB, entries []ShellEntry) error {
+	entries, err := shellEntriesNeedingWrite(ctx, db, entries)
+	if err != nil {
+		return err
+	}
 	if len(entries) == 0 {
 		return nil
 	}
@@ -351,13 +357,10 @@ func BatchUpsertShellPackages(ctx context.Context, db *sql.DB, entries []ShellEn
 		INSERT INTO packages (type, name, last_committed, is_active, versions_json, created_at, updated_at)
 		VALUES (?, ?, ?, 1, '{}', ?, ?)
 		ON CONFLICT(type, name) DO UPDATE SET
-			last_committed = CASE
-				WHEN excluded.last_committed > COALESCE(packages.last_committed, '')
-				THEN excluded.last_committed
-				ELSE packages.last_committed
-			END,
+			last_committed = excluded.last_committed,
 			updated_at = excluded.updated_at
-		WHERE packages.permanently_closed = 0`)
+		WHERE packages.permanently_closed = 0
+			AND excluded.last_committed > COALESCE(packages.last_committed, '')`)
 	if err != nil {
 		return fmt.Errorf("preparing statement: %w", err)
 	}
@@ -371,6 +374,73 @@ func BatchUpsertShellPackages(ctx context.Context, db *sql.DB, entries []ShellEn
 	}
 	return tx.Commit()
 }
+
+// shellEntriesNeedingWrite returns the entries that BatchUpsertShellPackages
+// would actually change: packages not yet stored, and stored packages that
+// aren't permanently closed whose last_committed is older than the entry's.
+func shellEntriesNeedingWrite(ctx context.Context, db *sql.DB, entries []ShellEntry) ([]ShellEntry, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+
+	type stored struct {
+		lastCommitted string
+		closed        bool
+	}
+	type key struct{ typ, name string }
+	existing := make(map[key]stored, len(entries))
+
+	byType := make(map[string][]any)
+	for _, e := range entries {
+		byType[e.Type] = append(byType[e.Type], e.Name)
+	}
+	for typ, names := range byType {
+		for start := 0; start < len(names); start += shellLookupChunk {
+			chunk := names[start:min(start+shellLookupChunk, len(names))]
+			args := append([]any{typ}, chunk...)
+			rows, err := db.QueryContext(ctx,
+				`SELECT name, COALESCE(last_committed, ''), permanently_closed FROM packages
+				WHERE type = ? AND name IN (?`+strings.Repeat(",?", len(chunk)-1)+`)`, args...)
+			if err != nil {
+				return nil, fmt.Errorf("looking up shell packages: %w", err)
+			}
+			for rows.Next() {
+				var name, lc string
+				var closed bool
+				if err := rows.Scan(&name, &lc, &closed); err != nil {
+					_ = rows.Close()
+					return nil, fmt.Errorf("scanning shell package: %w", err)
+				}
+				existing[key{typ, name}] = stored{lastCommitted: lc, closed: closed}
+			}
+			err = rows.Err()
+			_ = rows.Close()
+			if err != nil {
+				return nil, fmt.Errorf("looking up shell packages: %w", err)
+			}
+		}
+	}
+
+	var out []ShellEntry
+	for _, e := range entries {
+		s, ok := existing[key{e.Type, e.Name}]
+		if !ok {
+			out = append(out, e)
+			continue
+		}
+		if s.closed || e.LastCommitted == nil {
+			continue
+		}
+		if *timeStr(e.LastCommitted) > s.lastCommitted {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+// shellLookupChunk bounds the IN list of one shellEntriesNeedingWrite query,
+// well under SQLite's bound-parameter limit.
+const shellLookupChunk = 500
 
 // BatchUpsertPackages inserts or updates full package records in a single transaction.
 func BatchUpsertPackages(ctx context.Context, db *sql.DB, pkgs []*Package) error {
