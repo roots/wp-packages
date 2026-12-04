@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -12,8 +14,13 @@ import (
 
 func setupTestDB(t *testing.T) *sql.DB {
 	t.Helper()
+	return setupTestDBAt(t, ":memory:")
+}
 
-	database, err := db.Open(":memory:")
+func setupTestDBAt(t *testing.T, path string) *sql.DB {
+	t.Helper()
+
+	database, err := db.Open(path)
 	if err != nil {
 		t.Fatalf("opening test db: %v", err)
 	}
@@ -596,6 +603,213 @@ func TestBatchUpsertShellPackages(t *testing.T) {
 	_ = database.QueryRow("SELECT last_committed FROM packages WHERE name='akismet'").Scan(&lastCommitted)
 	if lastCommitted != "2026-01-15T00:00:00Z" {
 		t.Errorf("last_committed should not have been overwritten, got %s", lastCommitted)
+	}
+}
+
+func TestBatchUpsertShellPackages_OnlyWritesRealChanges(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	lc := time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC)
+	if err := BatchUpsertShellPackages(ctx, database, []ShellEntry{
+		{Type: "plugin", Name: "same", LastCommitted: &lc},
+		{Type: "plugin", Name: "older", LastCommitted: &lc},
+		{Type: "plugin", Name: "newer", LastCommitted: &lc},
+		{Type: "plugin", Name: "no-date", LastCommitted: &lc},
+		{Type: "plugin", Name: "closed", LastCommitted: &lc},
+		{Type: "plugin", Name: "never-dated"},
+	}); err != nil {
+		t.Fatalf("seeding: %v", err)
+	}
+	const old = "2020-01-01T00:00:00Z"
+	if _, err := database.Exec(`UPDATE packages SET updated_at = ?`, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE packages SET permanently_closed = 1, is_active = 0 WHERE name = 'closed'`); err != nil {
+		t.Fatal(err)
+	}
+
+	older := lc.AddDate(0, -1, 0)
+	newer := lc.AddDate(0, 1, 0)
+	if err := BatchUpsertShellPackages(ctx, database, []ShellEntry{
+		{Type: "plugin", Name: "same", LastCommitted: &lc},
+		{Type: "plugin", Name: "older", LastCommitted: &older},
+		{Type: "plugin", Name: "newer", LastCommitted: &newer},
+		{Type: "plugin", Name: "no-date"},
+		{Type: "plugin", Name: "closed", LastCommitted: &newer},
+		{Type: "plugin", Name: "never-dated", LastCommitted: &lc},
+		{Type: "plugin", Name: "brand-new"},
+		{Type: "theme", Name: "same"}, // same slug, other type: new
+	}); err != nil {
+		t.Fatalf("second upsert: %v", err)
+	}
+
+	want := map[string]struct{ lastCommitted, updated string }{
+		"plugin/same":        {"2026-01-15T00:00:00Z", old},
+		"plugin/older":       {"2026-01-15T00:00:00Z", old},
+		"plugin/newer":       {"2026-02-15T00:00:00Z", "changed"},
+		"plugin/no-date":     {"2026-01-15T00:00:00Z", old},
+		"plugin/closed":      {"2026-01-15T00:00:00Z", old},
+		"plugin/never-dated": {"2026-01-15T00:00:00Z", "changed"},
+		"plugin/brand-new":   {"", "changed"},
+		"theme/same":         {"", "changed"},
+	}
+	rows, err := database.Query(`SELECT type || '/' || name, COALESCE(last_committed, ''), updated_at FROM packages`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	seen := 0
+	for rows.Next() {
+		var key, lastCommitted, updated string
+		if err := rows.Scan(&key, &lastCommitted, &updated); err != nil {
+			t.Fatal(err)
+		}
+		w, ok := want[key]
+		if !ok {
+			t.Errorf("unexpected package %s", key)
+			continue
+		}
+		seen++
+		if lastCommitted != w.lastCommitted {
+			t.Errorf("%s: last_committed = %q, want %q", key, lastCommitted, w.lastCommitted)
+		}
+		if w.updated == old && updated != old {
+			t.Errorf("%s: updated_at bumped to %s with nothing changed", key, updated)
+		}
+		if w.updated == "changed" && updated == old {
+			t.Errorf("%s: updated_at not bumped on a real change", key)
+		}
+	}
+	if seen != len(want) {
+		t.Errorf("found %d of %d packages", seen, len(want))
+	}
+}
+
+// A batch of already-known packages must not wait for the write lock: SVN
+// discovery runs one per 500 packages, and taking the lock for each starves
+// other writers (install telemetry ingestion) for the whole run.
+func TestBatchUpsertShellPackages_UnchangedBatchSkipsWriteLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	database := setupTestDBAt(t, path)
+	ctx := context.Background()
+
+	lc := time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC)
+	var entries []ShellEntry
+	for i := range 1200 {
+		entries = append(entries, ShellEntry{Type: "plugin", Name: fmt.Sprintf("p%d", i), LastCommitted: &lc})
+	}
+	if err := BatchUpsertShellPackages(ctx, database, entries); err != nil {
+		t.Fatalf("seeding: %v", err)
+	}
+	for i := range entries {
+		if i%2 == 0 {
+			entries[i].LastCommitted = nil // the SVN listing has no dates
+		}
+	}
+
+	other, err := db.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+	tx, err := other.BeginTx(ctx, nil) // BEGIN IMMEDIATE: holds the write lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := BatchUpsertShellPackages(ctx, database, entries); err != nil {
+		t.Fatalf("unchanged batch waited for the write lock: %v", err)
+	}
+}
+
+func TestUpsertShellPackage_UnchangedKeepsUpdatedAt(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	lc := time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC)
+	if err := UpsertShellPackage(ctx, database, "plugin", "akismet", &lc); err != nil {
+		t.Fatal(err)
+	}
+	const old = "2020-01-01T00:00:00Z"
+	if _, err := database.Exec(`UPDATE packages SET updated_at = ?`, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpsertShellPackage(ctx, database, "plugin", "akismet", &lc); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpsertShellPackage(ctx, database, "plugin", "akismet", nil); err != nil {
+		t.Fatal(err)
+	}
+	older := lc.AddDate(0, -1, 0)
+	if err := UpsertShellPackage(ctx, database, "plugin", "akismet", &older); err != nil {
+		t.Fatal(err)
+	}
+	assertShellRow(t, database, "akismet", "2026-01-15T00:00:00Z", old)
+
+	if _, err := database.Exec(`UPDATE packages SET permanently_closed = 1, is_active = 0`); err != nil {
+		t.Fatal(err)
+	}
+	newer := lc.AddDate(0, 1, 0)
+	if err := UpsertShellPackage(ctx, database, "plugin", "akismet", &newer); err != nil {
+		t.Fatal(err)
+	}
+	assertShellRow(t, database, "akismet", "2026-01-15T00:00:00Z", old)
+}
+
+// The write step must not trust the prefilter: a row can change between the
+// read and the write, so the SQL itself has to refuse no-op and backwards
+// updates.
+func TestWriteShellEntries_GuardsWithoutPrefilter(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	lc := time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC)
+	if err := writeShellEntries(ctx, database, []ShellEntry{
+		{Type: "plugin", Name: "a", LastCommitted: &lc},
+		{Type: "plugin", Name: "b", LastCommitted: &lc},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const old = "2020-01-01T00:00:00Z"
+	if _, err := database.Exec(`UPDATE packages SET updated_at = ?`, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE packages SET permanently_closed = 1, is_active = 0 WHERE name = 'b'`); err != nil {
+		t.Fatal(err)
+	}
+
+	older := lc.AddDate(0, -1, 0)
+	newer := lc.AddDate(0, 1, 0)
+	for _, e := range []ShellEntry{
+		{Type: "plugin", Name: "a", LastCommitted: &older},
+		{Type: "plugin", Name: "a"},
+		{Type: "plugin", Name: "a", LastCommitted: &lc},
+		{Type: "plugin", Name: "b", LastCommitted: &newer},
+	} {
+		if err := writeShellEntries(ctx, database, []ShellEntry{e}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertShellRow(t, database, "a", "2026-01-15T00:00:00Z", old)
+	assertShellRow(t, database, "b", "2026-01-15T00:00:00Z", old)
+}
+
+func assertShellRow(t *testing.T, database *sql.DB, name, wantLastCommitted, wantUpdated string) {
+	t.Helper()
+	var lastCommitted, updated string
+	if err := database.QueryRow(`SELECT COALESCE(last_committed, ''), updated_at FROM packages WHERE type = 'plugin' AND name = ?`, name).
+		Scan(&lastCommitted, &updated); err != nil {
+		t.Fatal(err)
+	}
+	if lastCommitted != wantLastCommitted {
+		t.Errorf("%s: last_committed = %q, want %q", name, lastCommitted, wantLastCommitted)
+	}
+	if updated != wantUpdated {
+		t.Errorf("%s: updated_at = %q, want %q", name, updated, wantUpdated)
 	}
 }
 

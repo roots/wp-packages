@@ -57,6 +57,23 @@ func setETag(w http.ResponseWriter, r *http.Request, parts ...string) bool {
 	return false
 }
 
+// serverStarted is part of page ETags so a deploy (new templates) never
+// answers 304 with a page rendered by the previous release.
+var serverStarted = strconv.FormatInt(time.Now().UnixNano(), 36)
+
+// detailETagParts seeds a package page's ETag with everything the page shows
+// that can change. updated_at alone isn't enough: install counts and the OG
+// image are written without touching it.
+func detailETagParts(pkg *packageDetail, monthlyInstalls []telemetry.MonthlyInstall) []string {
+	return []string{
+		"detail", serverStarted, pkg.Type, pkg.Name, pkg.UpdatedAt,
+		strconv.FormatInt(pkg.WpPackagesInstallsTotal, 10),
+		// The page only shows whether an OG image exists; its URL is fixed.
+		strconv.FormatBool(pkg.OGImageGeneratedAt != nil),
+		fmt.Sprint(monthlyInstalls),
+	}
+}
+
 type packageRow struct {
 	ID                      int64
 	Type                    string
@@ -122,7 +139,7 @@ func handleIndex(a *app.App, tmpl *templateSet) http.HandlerFunc {
 		}
 
 		w.Header().Set("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=3600")
-		if setETag(w, r, "index", stats.UpdatedAt, filters.Search, filters.Type, filters.Sort, strconv.Itoa(page)) {
+		if setETag(w, r, "index", serverStarted, stats.UpdatedAt, filters.Search, filters.Type, filters.Sort, strconv.Itoa(page)) {
 			return
 		}
 
@@ -425,7 +442,7 @@ func handleDetail(a *app.App, tmpl *templateSet) http.HandlerFunc {
 		}
 
 		w.Header().Set("Cache-Control", "public, max-age=60, s-maxage=3600, stale-while-revalidate=86400")
-		if setETag(w, r, "detail", pkg.Type, pkg.Name, pkg.UpdatedAt) {
+		if setETag(w, r, detailETagParts(pkg, monthlyInstalls)...) {
 			return
 		}
 
