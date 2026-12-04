@@ -158,11 +158,11 @@ func Latest(versions map[string]string) string {
 			continue
 		}
 		if IsStable(v) {
-			if latestStable == "" || Compare(v, latestStable) > 0 {
+			if latestStable == "" || newerThan(v, latestStable) {
 				latestStable = v
 			}
 		}
-		if latestAny == "" || Compare(v, latestAny) > 0 {
+		if latestAny == "" || newerThan(v, latestAny) {
 			latestAny = v
 		}
 	}
@@ -170,4 +170,14 @@ func Latest(versions map[string]string) string {
 		return latestStable
 	}
 	return latestAny
+}
+
+// newerThan reports whether a sorts after b. Distinct strings that Compare
+// treats as equal (1.0 and 1.0.0, -beta1 and -BETA1) are ordered by the
+// string itself, so the result doesn't depend on map iteration order.
+func newerThan(a, b string) bool {
+	if c := Compare(a, b); c != 0 {
+		return c > 0
+	}
+	return a > b
 }

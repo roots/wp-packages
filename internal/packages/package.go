@@ -253,6 +253,30 @@ func GetClosurePluginStatuses(ctx context.Context, db *sql.DB, slugs []string) (
 	return statuses, nil
 }
 
+// packageUpdatedAtOnChange is the updated_at assignment for a package upsert:
+// it moves only when something the site shows about the package changes, or
+// its Composer content does. A re-sync that brings back the same data (the
+// update step re-checks recently committed packages every run while wp.org's
+// API catches up) leaves it alone, so the sitemap, feed and page ETags only
+// see real changes. Downloads and ratings aren't shown, so they don't count.
+// The right-hand side of SET reads the row as it was before the update.
+const packageUpdatedAtOnChange = `CASE WHEN
+				packages.display_name IS NOT excluded.display_name
+				OR packages.description IS NOT excluded.description
+				OR packages.author IS NOT excluded.author
+				OR packages.homepage IS NOT excluded.homepage
+				OR packages.slug_url IS NOT excluded.slug_url
+				OR packages.versions_json IS NOT excluded.versions_json
+				OR packages.active_installs IS NOT excluded.active_installs
+				OR packages.current_version IS NOT excluded.current_version
+				OR packages.wporg_version IS NOT excluded.wporg_version
+				OR packages.is_active IS NOT excluded.is_active
+				OR excluded.last_committed > COALESCE(packages.last_committed, '')
+				OR (excluded.content_hash IS NOT NULL AND excluded.content_hash IS NOT packages.content_hash)
+			THEN excluded.updated_at
+			ELSE packages.updated_at
+			END`
+
 // UpsertPackage inserts or updates a package record by (type, name).
 func UpsertPackage(ctx context.Context, db *sql.DB, pkg *Package) error {
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -290,7 +314,7 @@ func UpsertPackage(ctx context.Context, db *sql.DB, pkg *Package) error {
 			content_hash = COALESCE(excluded.content_hash, packages.content_hash),
 			content_changed_at = COALESCE(excluded.content_changed_at, packages.content_changed_at),
 			published_times_json = COALESCE(excluded.published_times_json, packages.published_times_json),
-			updated_at = excluded.updated_at`,
+			updated_at = `+packageUpdatedAtOnChange,
 		pkg.Type, pkg.Name, pkg.DisplayName, pkg.Description, pkg.Author,
 		pkg.Homepage, pkg.SlugURL, pkg.VersionsJSON,
 		pkg.Downloads, pkg.ActiveInstalls, pkg.CurrentVersion, pkg.WporgVersion, pkg.Rating,
@@ -493,7 +517,7 @@ func BatchUpsertPackages(ctx context.Context, db *sql.DB, pkgs []*Package) error
 			content_hash = COALESCE(excluded.content_hash, packages.content_hash),
 			content_changed_at = COALESCE(excluded.content_changed_at, packages.content_changed_at),
 			published_times_json = COALESCE(excluded.published_times_json, packages.published_times_json),
-			updated_at = excluded.updated_at`)
+			updated_at = `+packageUpdatedAtOnChange)
 	if err != nil {
 		return fmt.Errorf("preparing statement: %w", err)
 	}

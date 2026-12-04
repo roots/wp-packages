@@ -303,10 +303,27 @@ func TestLatest(t *testing.T) {
 			versions: map[string]string{"1.0": "", "2.0": "", "3.0": ""},
 			want:     "3.0",
 		},
+		{
+			name:     "equal versions break the tie by string",
+			versions: map[string]string{"1.0": "", "1.0.0": "", "0.9": ""},
+			want:     "1.0.0",
+		},
+		{
+			name:     "equal pre-releases break the tie by string",
+			versions: map[string]string{"1.0-beta1": "", "1.0-BETA1": ""},
+			want:     "1.0-beta1",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			// Map iteration order is random; repeat so a tie broken by
+			// iteration order shows up.
+			for range 50 {
+				if got := Latest(tt.versions); got != tt.want {
+					t.Fatalf("Latest() = %q, want %q", got, tt.want)
+				}
+			}
 			got := Latest(tt.versions)
 			if got != tt.want {
 				t.Errorf("Latest() = %q, want %q", got, tt.want)
