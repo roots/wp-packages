@@ -1030,3 +1030,111 @@ func TestGetClosureEventsSortTiesBreakByRecency(t *testing.T) {
 		t.Errorf("expected Newer first on equal plugin_count, got %+v", events)
 	}
 }
+
+// A re-sync that brings back the same data must leave updated_at alone (it
+// feeds the sitemap, the feed and package page ETags), while still storing
+// the sync bookkeeping and counters; any change the site shows must move it.
+func TestUpsertPackage_UpdatedAtOnlyMovesOnRealChange(t *testing.T) {
+	str := func(s string) *string { return &s }
+	lc := time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC)
+	base := func() *Package {
+		rating := 90.0
+		return &Package{
+			Type: "plugin", Name: "foo",
+			DisplayName: str("Foo"), Description: str("Does foo"), Author: str("Someone"),
+			Homepage: str("https://example.com"), SlugURL: str("https://wordpress.org/plugins/foo/"),
+			VersionsJSON: `{"1.0.0":"https://example.com/foo.1.0.0.zip"}`,
+			Downloads:    100, ActiveInstalls: 1000,
+			CurrentVersion: str("1.0.0"), WporgVersion: str("1.0.0"),
+			Rating: &rating, NumRatings: 5, IsActive: true,
+			LastCommitted: &lc, ContentHash: str("hash-1"),
+		}
+	}
+
+	upserts := map[string]func(context.Context, *sql.DB, *Package) error{
+		"UpsertPackage": UpsertPackage,
+		"BatchUpsertPackages": func(ctx context.Context, db *sql.DB, p *Package) error {
+			return BatchUpsertPackages(ctx, db, []*Package{p})
+		},
+	}
+	same := func(p *Package) {
+		now := time.Now().UTC()
+		run := int64(99)
+		p.LastSyncedAt, p.LastSyncRunID = &now, &run
+		p.Downloads, p.NumRatings = 200, 6
+		rating := 80.0
+		p.Rating = &rating
+	}
+	// Re-syncs that change nothing shown: the update step's stale-retry path
+	// re-sends the same hash and last_committed; other callers may send an
+	// older last_committed or no hash at all.
+	unchanged := map[string]func(*Package){
+		"same hash and date": func(*Package) {},
+		"older date, no hash": func(p *Package) {
+			older := lc.AddDate(0, -1, 0)
+			p.LastCommitted = &older
+			p.ContentHash = nil
+		},
+	}
+	changes := map[string]func(*Package){
+		"display name":    func(p *Package) { p.DisplayName = str("Foo Pro") },
+		"description":     func(p *Package) { p.Description = nil },
+		"author":          func(p *Package) { p.Author = str("Someone Else") },
+		"homepage":        func(p *Package) { p.Homepage = str("https://example.org") },
+		"slug url":        func(p *Package) { p.SlugURL = str("https://wordpress.org/plugins/foo-2/") },
+		"versions":        func(p *Package) { p.VersionsJSON = `{}` },
+		"active installs": func(p *Package) { p.ActiveInstalls = 2000 },
+		"current version": func(p *Package) { p.CurrentVersion = str("1.1.0") },
+		"wporg version":   func(p *Package) { p.WporgVersion = str("1.1.0") },
+		"is active":       func(p *Package) { p.IsActive = false },
+		"last committed": func(p *Package) {
+			newer := lc.AddDate(0, 1, 0)
+			p.LastCommitted = &newer
+		},
+		"content hash": func(p *Package) { p.ContentHash = str("hash-2") },
+	}
+
+	const old = "2020-01-01T00:00:00Z"
+	for upsertName, upsert := range upserts {
+		run := func(t *testing.T, mutate func(*Package)) (updated string, downloads int64) {
+			t.Helper()
+			database := setupTestDB(t)
+			ctx := context.Background()
+			if err := upsert(ctx, database, base()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := database.Exec(`UPDATE packages SET updated_at = ?`, old); err != nil {
+				t.Fatal(err)
+			}
+			p := base()
+			same(p)
+			mutate(p)
+			if err := upsert(ctx, database, p); err != nil {
+				t.Fatal(err)
+			}
+			if err := database.QueryRow(`SELECT updated_at, downloads FROM packages WHERE name = 'foo'`).Scan(&updated, &downloads); err != nil {
+				t.Fatal(err)
+			}
+			return updated, downloads
+		}
+
+		for name, change := range unchanged {
+			t.Run(upsertName+"/unchanged/"+name, func(t *testing.T) {
+				updated, downloads := run(t, change)
+				if updated != old {
+					t.Errorf("updated_at moved to %s on a re-sync with nothing shown changed", updated)
+				}
+				if downloads != 200 {
+					t.Errorf("downloads = %d, want 200 (the row must still be written)", downloads)
+				}
+			})
+		}
+		for name, change := range changes {
+			t.Run(upsertName+"/"+name, func(t *testing.T) {
+				if updated, _ := run(t, change); updated == old {
+					t.Errorf("updated_at didn't move when %s changed", name)
+				}
+			})
+		}
+	}
+}
