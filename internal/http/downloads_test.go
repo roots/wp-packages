@@ -241,6 +241,7 @@ func TestClientIP(t *testing.T) {
 		{"10.0.0.1:80", "10.0.0.1"},
 		{"[::1]:8080", "::1"},
 		{"192.168.1.1", "192.168.1.1"}, // no port
+		{"2001:db8::1", "2001:db8::1"}, // no port, as RealIP sets it
 	}
 	for _, tt := range tests {
 		t.Run(tt.remoteAddr, func(t *testing.T) {
@@ -250,6 +251,53 @@ func TestClientIP(t *testing.T) {
 				t.Errorf("clientIP(%q) = %q, want %q", tt.remoteAddr, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestRateLimitKey(t *testing.T) {
+	tests := []struct {
+		remoteAddr string
+		want       string
+	}{
+		{"192.168.1.1:12345", "192.168.1.1"},
+		{"192.168.1.1", "192.168.1.1"},
+		{"::ffff:192.168.1.1", "192.168.1.1"},
+		{"2001:db8:1:2::1", "2001:db8:1:2::/64"},
+		{"[2001:db8:1:2:ffff::9]:443", "2001:db8:1:2::/64"},
+		{"2001:db8:1:3::1", "2001:db8:1:3::/64"},
+		{"", ""},
+		{"not-an-ip", "not-an-ip"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.remoteAddr, func(t *testing.T) {
+			got := rateLimitKey(&http.Request{RemoteAddr: tt.remoteAddr})
+			if got != tt.want {
+				t.Errorf("rateLimitKey(%q) = %q, want %q", tt.remoteAddr, got, tt.want)
+			}
+		})
+	}
+}
+
+// Caddy connects from one address for every client and passes the client's IP
+// in X-Real-IP, so that header has to be what separates installs.
+func TestDownloads_CountsClientsBehindProxySeparately(t *testing.T) {
+	a := setupTestApp(t)
+	handler := NewRouter(a)
+
+	body := `{"downloads":[{"name":"wp-plugin/akismet","version":"5.0"}]}`
+	for _, ip := range []string{"203.0.113.1", "203.0.113.2", "2001:db8::1", "203.0.113.1"} {
+		req := httptest.NewRequest("POST", "/downloads", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("X-Real-IP", ip)
+		req.Header.Set("User-Agent", "Composer/2.0")
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+	}
+
+	drainSpool(t, a)
+	var count int
+	_ = a.DB.QueryRow("SELECT COUNT(*) FROM install_events").Scan(&count)
+	if count != 3 {
+		t.Errorf("expected 3 events (one per client), got %d", count)
 	}
 }
 

@@ -71,10 +71,16 @@ dedupe_hash   = sha256(ip_hash + package_id + version + user_agent_hash)
 - Unique constraint on `(dedupe_hash, dedupe_bucket)`.
 - Ingest via `INSERT OR IGNORE` — duplicates within the same bucket are silently dropped.
 - Default `dedupe_window_seconds`: `3600` (1 hour).
+- `ip_hash` is an HMAC of the client IP, keyed with a random value generated at server startup and never stored, so it can't be reversed to an IP. Hashes from before and after a restart aren't comparable.
+
+### Client IP
+
+The client IP comes from Cloudflare: Caddy reads `CF-Connecting-IP`, trusting it only from `cloudflare_ip_ranges` (`deploy/ansible/group_vars/production/main.yml`), and passes it on as `X-Real-IP`. If Cloudflare adds a range, update that list and provision; until then every client arriving through the new range shares a Cloudflare IP, so their installs are deduped together and they share login and API rate limits.
 
 ### Tradeoffs
 
 - Dedupe at bucket granularity (close to the Laravel app's rolling-window behavior).
+- A client that repeats an install just before and just after a server restart is counted twice.
 - Simpler and lock-free under SQLite's write serialization.
 - `created_at` and the dedupe bucket come from when the request was received, not when the event was ingested, so replaying a spooled event is a no-op.
 

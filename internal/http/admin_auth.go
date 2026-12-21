@@ -29,7 +29,7 @@ func handleLogin(a *app.App) http.HandlerFunc {
 	limiter := newLoginRateLimiter()
 
 	return func(w http.ResponseWriter, r *http.Request) {
-		ip := clientIP(r)
+		ip := rateLimitKey(r)
 		now := time.Now()
 		if !limiter.allow(ip, now) {
 			http.Redirect(w, r, "/admin/login?error=too+many+attempts", http.StatusSeeOther)

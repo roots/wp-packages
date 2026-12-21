@@ -2,7 +2,9 @@ package telemetry
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"fmt"
 	"testing"
 	"time"
 
@@ -87,6 +89,27 @@ func setupTestDBAt(t *testing.T, path string) *sql.DB {
 
 	t.Cleanup(func() { _ = database.Close() })
 	return database
+}
+
+func TestHashIP(t *testing.T) {
+	const ip = "192.0.2.1"
+	got := HashIP(ip)
+	if got != HashIP(ip) {
+		t.Error("same IP should hash the same within a process")
+	}
+	if got == HashIP("192.0.2.2") {
+		t.Error("different IPs should hash differently")
+	}
+	if got == fmt.Sprintf("%x", sha256.Sum256([]byte(ip))) {
+		t.Error("hash must be keyed; a plain digest of an IP can be reversed")
+	}
+
+	orig := ipHashKey
+	t.Cleanup(func() { ipHashKey = orig })
+	ipHashKey = newIPHashKey()
+	if got == HashIP(ip) {
+		t.Error("hash should depend on the key")
+	}
 }
 
 func TestRecordInstall(t *testing.T) {
