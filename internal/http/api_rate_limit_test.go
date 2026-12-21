@@ -92,6 +92,31 @@ func TestAPIRateLimiter_Middleware(t *testing.T) {
 	}
 }
 
+func TestAPIRateLimiter_IPv6SharesLimitPerSubnet(t *testing.T) {
+	handler := newAPIRateLimiter().RateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	get := func(ip string) int {
+		req := httptest.NewRequest("GET", "/api/stats", nil)
+		req.RemoteAddr = ip
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w.Code
+	}
+
+	for i := range apiRateLimitPerIP {
+		if code := get(fmt.Sprintf("2001:db8:1:2::%d", i+1)); code != http.StatusOK {
+			t.Fatalf("request %d: got %d, want 200", i+1, code)
+		}
+	}
+	if code := get("2001:db8:1:2::ffff"); code != http.StatusTooManyRequests {
+		t.Errorf("same /64: got %d, want 429", code)
+	}
+	if code := get("2001:db8:1:3::1"); code != http.StatusOK {
+		t.Errorf("different /64: got %d, want 200", code)
+	}
+}
+
 func TestAPIRateLimiter_Sweep(t *testing.T) {
 	l := newAPIRateLimiter()
 

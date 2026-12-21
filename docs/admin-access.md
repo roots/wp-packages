@@ -4,7 +4,9 @@
 
 Admin access is protected by in-app authentication. Email/password login and admin authorization are required for all protected `/admin/*` routes.
 
-**Note:** The app always trusts `X-Real-IP` / `X-Forwarded-For` headers for client IP resolution (used for login rate limiting and telemetry dedupe). It must be deployed behind a trusted reverse proxy (Caddy) — never exposed directly to the internet.
+**Note:** The app always trusts `X-Real-IP` / `X-Forwarded-For` headers for client IP resolution (used for login rate limiting and telemetry dedupe). It must be deployed behind a trusted reverse proxy (Caddy) — never exposed directly to the internet. Caddy sets `X-Real-IP` from Cloudflare's `CF-Connecting-IP`, which it only trusts from the ranges in `cloudflare_ip_ranges` (`deploy/ansible/group_vars/production/main.yml`).
+
+Login and API rate limits apply per client IP; IPv6 clients are grouped by /64.
 
 ## Admin Bootstrap
 

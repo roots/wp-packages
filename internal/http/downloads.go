@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"sync/atomic"
 	"time"
 
@@ -139,4 +140,20 @@ func clientIP(r *http.Request) string {
 		return r.RemoteAddr // fallback if no port
 	}
 	return host
+}
+
+// rateLimitKey returns the key per-client rate limits count against. A single
+// IPv6 client usually controls a whole /64, so those addresses share a key;
+// otherwise it could avoid a limit by changing address.
+func rateLimitKey(r *http.Request) string {
+	ip := clientIP(r)
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	return netip.PrefixFrom(addr.WithZone(""), 64).Masked().String()
 }

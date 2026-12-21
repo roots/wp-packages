@@ -2,6 +2,8 @@ package telemetry
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"fmt"
@@ -61,9 +63,24 @@ type InstallParams struct {
 	UserAgentHash string
 }
 
-// HashIP returns the SHA-256 hex digest of an IP address string.
+// ipHashKey keys HashIP. There are few enough IPv4 addresses to reverse a
+// plain hash by trying them all, so the key is random per process and never
+// stored. A restart therefore starts a new dedupe scope: a client that
+// repeats an install just before and just after one is counted twice.
+var ipHashKey = newIPHashKey()
+
+func newIPHashKey() []byte {
+	key := make([]byte, sha256.Size)
+	_, _ = rand.Read(key) // never returns an error
+	return key
+}
+
+// HashIP returns a keyed SHA-256 hex digest of an IP address string. Digests
+// are only comparable within one process; see ipHashKey.
 func HashIP(ip string) string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(ip)))
+	mac := hmac.New(sha256.New, ipHashKey)
+	mac.Write([]byte(ip))
+	return fmt.Sprintf("%x", mac.Sum(nil))
 }
 
 // HashUserAgent returns the SHA-256 hex digest of a User-Agent string.

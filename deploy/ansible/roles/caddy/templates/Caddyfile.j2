@@ -1,3 +1,13 @@
+{
+	servers {
+		# Requests arrive through Cloudflare, so {client_ip} is taken from
+		# CF-Connecting-IP. It's only believed from Cloudflare's addresses;
+		# for anyone else {client_ip} is the connecting address.
+		trusted_proxies static {{ cloudflare_ip_ranges | join(' ') }}
+		client_ip_headers CF-Connecting-IP
+	}
+}
+
 {{ app_domain }} {
 	# TLS via Cloudflare origin certificate
 	tls /etc/caddy/certs/origin.pem /etc/caddy/certs/origin-key.pem
@@ -22,7 +32,7 @@
 
 	# Reverse proxy to Go app — retry during restarts for zero-downtime deploys
 	reverse_proxy {{ go_upstream_addr | default("localhost" ~ go_listen_addr) }} {
-		header_up X-Real-IP {remote_host}
+		header_up X-Real-IP {client_ip}
 		lb_try_duration 10s
 		lb_try_interval 100ms
 		fail_duration 10s

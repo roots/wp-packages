@@ -1,6 +1,7 @@
 package http
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -142,5 +143,33 @@ func TestLogin_ThrottlesRepeatedFailures(t *testing.T) {
 	}
 	if loc := w.Header().Get("Location"); !strings.Contains(loc, "error=too+many+attempts") {
 		t.Fatalf("throttled attempt should redirect with too many attempts error, got %q", loc)
+	}
+}
+
+func TestLogin_ThrottlesIPv6PerSubnet(t *testing.T) {
+	a := setupTestApp(t)
+	handler := handleLogin(a)
+
+	form := url.Values{"email": {"wrong@example.com"}, "password": {"wrong"}}
+	login := func(ip string) string {
+		req := httptest.NewRequest("POST", "/admin/login", strings.NewReader(form.Encode()))
+		req.RemoteAddr = ip
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w.Header().Get("Location")
+	}
+
+	const throttled = "error=too+many+attempts"
+	for i := range maxFailedLoginAttempts {
+		if loc := login(fmt.Sprintf("2001:db8:1:2::%d", i+1)); strings.Contains(loc, throttled) {
+			t.Fatalf("attempt %d was throttled early", i+1)
+		}
+	}
+	if loc := login("2001:db8:1:2::ffff"); !strings.Contains(loc, throttled) {
+		t.Errorf("same /64 should be throttled, got %q", loc)
+	}
+	if loc := login("2001:db8:1:3::1"); strings.Contains(loc, throttled) {
+		t.Error("different /64 should not be throttled")
 	}
 }
