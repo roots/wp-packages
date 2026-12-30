@@ -107,7 +107,7 @@ Runs under the pipeline lock and recomputes `content_hash`, so the next pipeline
 wppackages aggregate-installs
 ```
 
-Recomputes `wp_packages_installs_total`, `wp_packages_installs_30d`, and `last_installed_at` on all packages.
+Recomputes `wp_packages_installs_total`, `wp_packages_installs_30d`, and `last_installed_at` on all packages, and updates the permanent `monthly_installs` and `daily_installs` history (see [Aggregation](telemetry.md#aggregation)).
 
 ### Check Status
 
