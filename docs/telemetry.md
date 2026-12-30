@@ -137,6 +137,22 @@ Rollups written to `packages`:
 | `wp_packages_installs_30d` | Installs in the last 30 days |
 | `last_installed_at` | Timestamp of most recent install |
 
+Install history is kept in two tables that are never pruned:
+
+| Table | Granularity |
+|-------|-------------|
+| `monthly_installs` | Package, month |
+| `daily_installs` | Package, day (UTC), version |
+
+Raw `install_events` rows are deleted after 365 days, once both tables have counted them (the newest event is always kept, so its ID is never reused). That permanently drops the time of day, the IP and user agent hashes, and which packages were installed together.
+
+Each table tracks the last event it counted in `site_meta` (`aggregate_watermark`, `aggregate_daily_watermark`). `daily_installs` is filled in batches of 50,000 event IDs, one transaction each, so the first run after it is created backfills all existing events without holding the write lock throughout. An interrupted run resumes at the last finished batch.
+
+When reading `daily_installs`:
+
+- `version` is what the client reported, normally Composer's normalized form (`8.3.1.0` for `8.3.1`). It isn't validated against the package's versions.
+- Counts before 2026-12-21 were deduped on Cloudflare's IPs rather than the client's, so the series has a step there.
+
 ## UI Integration
 
 Public browser and detail pages expose:

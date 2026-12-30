@@ -72,6 +72,13 @@ func setupTestDBAt(t *testing.T, path string) *sql.DB {
 			installs INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (package_id, month)
 		);
+		CREATE TABLE daily_installs (
+			package_id INTEGER NOT NULL REFERENCES packages(id),
+			day TEXT NOT NULL,
+			version TEXT NOT NULL,
+			installs INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (package_id, day, version)
+		) WITHOUT ROWID;
 		CREATE TABLE site_meta (
 			key TEXT PRIMARY KEY,
 			value TEXT NOT NULL
@@ -451,8 +458,8 @@ func TestAggregateInstalls_PrunesOldEvents(t *testing.T) {
 	recent := now.Add(-24 * time.Hour).Format(time.RFC3339)
 	old := now.AddDate(0, 0, -400).Format(time.RFC3339)
 
-	_, _ = database.Exec(`INSERT INTO install_events (package_id, version, ip_hash, user_agent_hash, dedupe_bucket, dedupe_hash, created_at) VALUES (1, '5.0', 'a', 'b', 1, 'h1', ?)`, recent)
 	_, _ = database.Exec(`INSERT INTO install_events (package_id, version, ip_hash, user_agent_hash, dedupe_bucket, dedupe_hash, created_at) VALUES (1, '4.0', 'a', 'b', 1, 'h2', ?)`, old)
+	_, _ = database.Exec(`INSERT INTO install_events (package_id, version, ip_hash, user_agent_hash, dedupe_bucket, dedupe_hash, created_at) VALUES (1, '5.0', 'a', 'b', 1, 'h1', ?)`, recent)
 
 	result, err := AggregateInstalls(ctx, database)
 	if err != nil {
@@ -508,7 +515,7 @@ func TestAggregateInstalls_RecordsStepTimings(t *testing.T) {
 		t.Fatalf("aggregate: %v", err)
 	}
 
-	want := []string{"incremental", "aggregate_totals", "aggregate_30d", "find_reset_totals", "find_reset_30d", "update_totals", "reset_totals", "update_30d", "reset_30d", "prune", "refresh_site_stats"}
+	want := []string{"incremental", "aggregate_totals", "aggregate_30d", "find_reset_totals", "find_reset_30d", "update_totals", "reset_totals", "update_30d", "reset_30d", "daily", "prune", "refresh_site_stats"}
 	if len(result.Steps) != len(want) {
 		t.Fatalf("got %d steps, want %d: %+v", len(result.Steps), len(want), result.Steps)
 	}
